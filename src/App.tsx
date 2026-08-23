@@ -9,6 +9,8 @@ import {
   splitForFilter,
   type FilterParts,
 } from './domain/filter'
+import { isMemoDelimiter } from './domain/documentStructure'
+import { findHttpUrls } from './domain/httpUrls'
 import {
   aggregateTaskLines,
   collectFileRefs,
@@ -50,6 +52,7 @@ type CursorRestoreTarget = {
   column: number
   trimmedColumn: number
   completed: boolean
+  memoOffset?: number
 }
 
 type FilterInitialQuery = {
@@ -226,6 +229,22 @@ function normalizeRestoreLine(lineText: string): string {
   return firstNonEmptyLine(normalizeDocumentText(lineText)) ?? lineText
 }
 
+function findMemoRegion(text: string): { from: number; to: number } | undefined {
+  const lines = text.match(/[^\r\n]*(?:\r\n|\n|\r|$)/g) ?? []
+  let offset = 0
+  let from: number | undefined
+
+  for (const line of lines) {
+    if (isMemoDelimiter(line)) {
+      if (from === undefined) from = offset
+      else return { from, to: offset + line.length }
+    }
+    offset += line.length
+  }
+
+  return from === undefined ? undefined : { from, to: text.length }
+}
+
 function findRestorePosition(text: string, target: CursorRestoreTarget, fallback: number): number {
   const exactPosition = findLinePosition(text, target.lineText, target.column)
   if (exactPosition !== undefined) return exactPosition
@@ -251,6 +270,10 @@ function findRestorePosition(text: string, target: CursorRestoreTarget, fallback
 }
 
 function findSaveCursorPosition(text: string, target: CursorRestoreTarget, fallback: number): number {
+  if (target.memoOffset !== undefined) {
+    const memo = findMemoRegion(text)
+    if (memo) return memo.from + Math.min(target.memoOffset, memo.to - memo.from)
+  }
   if (target.completed) return Math.min(fallback, text.length)
   return findRestorePosition(text, target, fallback)
 }
@@ -313,7 +336,9 @@ function EditorApp() {
   const pendingRemoteFileRef = useRef<EditaskFile | null>(null)
   const sourceGutterCompartment = useRef(new Compartment())
   const readOnlyCompartment = useRef(new Compartment())
+  const refHighlightCompartment = useRef(new Compartment())
   const viewTasksRef = useRef<SourcedTaskLine[]>([])
+  const fileIndexRequestedForUserRef = useRef<string | null>(null)
   const [viewSpec] = useState(viewSpecFromHash)
   const viewOnly = viewSpec !== undefined
   const [fileName, setFileName] = useState(fileNameFromHash)
@@ -396,6 +421,10 @@ function EditorApp() {
     [currentFileRefs, fileDisplay, fileList],
   )
   const fileTree = useMemo(() => buildFileTree(displayedFiles, fileSort), [displayedFiles, fileSort])
+  const indexedFileNames = useMemo(
+    () => (fileList === null ? undefined : new Set(fileList.map((file) => file.name))),
+    [fileList],
+  )
   const quickSearchCandidates = useMemo(
     () => buildFileQuickSearchCandidates((fileList ?? []).map((file) => file.name)),
     [fileList],
@@ -429,6 +458,12 @@ function EditorApp() {
     }
   }, [fileListLoading, user])
 
+  useEffect(() => {
+    if (!user || fileIndexRequestedForUserRef.current === user.uid) return
+    fileIndexRequestedForUserRef.current = user.uid
+    void loadFileList()
+  }, [loadFileList, user])
+
   const openFileInNewTab = useCallback((nextName: string) => {
     const url = `${window.location.origin}${window.location.pathname}#/files/${encodeURIComponent(nextName)}`
     window.open(url, '_blank', 'noopener,noreferrer')
@@ -438,6 +473,14 @@ function EditorApp() {
     window.open(viewUrl(`${path}/*`), '_blank', 'noopener,noreferrer')
   }, [])
 
+  const toggleFileDrawer = useCallback(() => {
+    setFileDrawerOpen((open) => {
+      const nextOpen = !open
+      if (nextOpen && fileList === null) void loadFileList()
+      return nextOpen
+    })
+  }, [fileList, loadFileList])
+
   const openQuickSearchTarget = useCallback(
     (value: string) => {
       const target = value.trim().replace(/^(?:ref|r):/i, '')
@@ -446,7 +489,6 @@ function EditorApp() {
       else openFileInNewTab(target.replace(/\.txt$/i, '') || 'main')
       setQuickSearchQuery('')
       setQuickSearchIndex(0)
-      setFileDrawerOpen(false)
     },
     [openFileInNewTab],
   )
@@ -508,10 +550,12 @@ function EditorApp() {
   }, [conflictLocalContent, conflictModalOpen, pendingRemoteFile])
 
   const captureCursorRestoreTarget = useCallback((view: EditorView): CursorRestoreTarget => {
-    const line = view.state.doc.lineAt(view.state.selection.main.head)
-    const column = view.state.selection.main.head - line.from
+    const selectionHead = view.state.selection.main.head
+    const line = view.state.doc.lineAt(selectionHead)
+    const column = selectionHead - line.from
     const leadingSpaces = line.text.length - line.text.trimStart().length
     const task = parseTaskLine(line.text)
+    const memo = findMemoRegion(view.state.doc.toString())
     return {
       lineText: line.text,
       normalizedLineText: normalizeRestoreLine(line.text),
@@ -519,6 +563,8 @@ function EditorApp() {
       column,
       trimmedColumn: Math.max(0, column - leadingSpaces),
       completed: task.raw === undefined && Boolean(task.end),
+      memoOffset:
+        memo && selectionHead >= memo.from && selectionHead <= memo.to ? selectionHead - memo.from : undefined,
     }
   }, [])
 
@@ -814,6 +860,22 @@ function EditorApp() {
     window.addEventListener('keydown', handleGlobalFilterShortcut)
     return () => window.removeEventListener('keydown', handleGlobalFilterShortcut)
   }, [toggleFilter])
+
+  useEffect(() => {
+    const handleGlobalSidebarShortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.key.toLowerCase() !== 'b') return
+      if (event.defaultPrevented) return
+
+      const target = event.target instanceof Element ? event.target : undefined
+      if (target?.closest('input, textarea, select')) return
+
+      event.preventDefault()
+      toggleFileDrawer()
+    }
+
+    window.addEventListener('keydown', handleGlobalSidebarShortcut)
+    return () => window.removeEventListener('keydown', handleGlobalSidebarShortcut)
+  }, [toggleFileDrawer])
 
   useEffect(() => {
     if (!fileContextMenu) return undefined
@@ -1135,6 +1197,7 @@ function EditorApp() {
           EditorState.readOnly.of(viewOnly),
           EditorView.editable.of(!viewOnly),
         ]),
+        refHighlightCompartment.current.of(editaskHighlightExtensions()),
         Prec.highest(
           keymap.of([
             {
@@ -1171,7 +1234,6 @@ function EditorApp() {
             },
           ]),
         ),
-        editaskHighlightExtensions,
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             const currentText = filterActiveRef.current
@@ -1187,6 +1249,21 @@ function EditorApp() {
           }
         }),
         EditorView.domEventHandlers({
+          mousedown(event, view) {
+            if (!(event.ctrlKey || event.metaKey) || event.button !== 0) return false
+            const position = view.posAtCoords({ x: event.clientX, y: event.clientY })
+            if (position === null) return false
+
+            const line = view.state.doc.lineAt(position)
+            const url = findHttpUrls(line.text).find(
+              (candidate) => position >= line.from + candidate.from && position < line.from + candidate.to,
+            )
+            if (!url) return false
+
+            event.preventDefault()
+            window.open(url.url, '_blank', 'noopener,noreferrer')
+            return true
+          },
           keydown(event) {
             if (event.ctrlKey && event.key.toLowerCase() === 's') {
               event.preventDefault()
@@ -1239,6 +1316,12 @@ function EditorApp() {
       ],
     })
   }, [filterActive, viewOnly, viewSources])
+
+  useEffect(() => {
+    const view = editorView.current
+    if (!view) return
+    view.dispatch({ effects: refHighlightCompartment.current.reconfigure(editaskHighlightExtensions(indexedFileNames)) })
+  }, [indexedFileNames])
 
   return (
     <main className={`app-shell${fileDrawerOpen ? ' file-drawer-open' : ''}`}>
@@ -1393,7 +1476,6 @@ function EditorApp() {
                       title={`${entry.file.name}\n保存: ${formatSavedAt(entry.file.updatedAt)}`}
                       onClick={() => {
                         openFileInNewTab(entry.file!.name)
-                        setFileDrawerOpen(false)
                       }}
                       onContextMenu={(event) => {
                         event.preventDefault()
@@ -1410,7 +1492,6 @@ function EditorApp() {
                       title={`${entry.path}/* を統合ビューで開く`}
                       onClick={() => {
                         openFolderViewInNewTab(entry.path)
-                        setFileDrawerOpen(false)
                       }}
                     >
                       {entry.label}
@@ -1427,7 +1508,6 @@ function EditorApp() {
                   title={`${entry.file.name}\n保存: ${formatSavedAt(entry.file.updatedAt)}`}
                   onClick={() => {
                     openFileInNewTab(entry.file.name)
-                    setFileDrawerOpen(false)
                   }}
                   onContextMenu={(event) => {
                     event.preventDefault()
@@ -1462,11 +1542,7 @@ function EditorApp() {
           <button
             type="button"
             className="sidebar-toggle"
-            onClick={() => {
-              const nextOpen = !fileDrawerOpen
-              setFileDrawerOpen(nextOpen)
-              if (nextOpen && fileList === null) void loadFileList()
-            }}
+            onClick={toggleFileDrawer}
             aria-expanded={fileDrawerOpen}
             aria-controls="file-drawer"
             aria-label="ファイル一覧"
@@ -1608,7 +1684,7 @@ function EditorApp() {
           {'\u4eca\u65e5: '}{todayTaskSummary.remaining}{' \u5b8c\u4e86: '}{todayTaskSummary.completed}{' \u4f5c\u696d\u4e88\u6e2c: '}
           {formatWorkForecast(todayTaskSummary.estimatedMinutes)}
         </span>
-        <span>Ctrl+S Save / Ctrl+F Find / Ctrl+Shift+F Filter / Ctrl+Shift+Up/Down Date / Ctrl+R ref</span>
+        <span>Ctrl+B Sidebar / Ctrl+S Save / Ctrl+F Find / Ctrl+Shift+F Filter / Ctrl+Shift+Up/Down Date / Ctrl+R ref</span>
       </footer>
     </main>
   )

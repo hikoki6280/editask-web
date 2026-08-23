@@ -2,12 +2,15 @@
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { isMemoDelimiter, type DocumentLineKind } from '../domain/documentStructure'
 import { isCompletedTaskLine, isStartedTaskLine, isUrlRef, parseEstimateMinutes } from '../domain/editaskText'
+import { findHttpUrls } from '../domain/httpUrls'
 import { isSeparatorLine } from '../domain/separatorLine'
+import { matchesViewSelector, parseViewRef } from '../domain/viewRef'
 
 const attrMark = Decoration.mark({ class: 'cm-editask-attr' })
 const invalidAttrMark = Decoration.mark({ class: 'cm-editask-invalid-attr' })
 const refMark = Decoration.mark({ class: 'cm-editask-ref' })
 const refUrlMark = Decoration.mark({ class: 'cm-editask-ref-url' })
+const missingRefMark = Decoration.mark({ class: 'cm-editask-missing-ref' })
 const separatorLine = Decoration.line({ class: 'cm-editask-separator' })
 const memoLine = Decoration.line({ class: 'cm-editask-memo' })
 const completedLine = Decoration.line({ class: 'cm-editask-completed' })
@@ -16,6 +19,8 @@ const startedLine = Decoration.line({ class: 'cm-editask-started' })
 const tokenRe = /\b(?<key>rep|days|hold|m|ref|r):(?<val>\S+)/g
 const dateLineRe =
   /^\s*(?:(?:\d{2}:\d{2}|-)(?:\s+(?:\d{2}:\d{2}|-))?\s+)?\d{4}\/\d{2}\/\d{2}(?:\s+(?<dow>[月火水木金土日]))?/
+
+type InlineDecoration = { from: number; to: number; decoration: Decoration }
 
 function classifyDocumentLine(lineText: string, inMemo: boolean): { kind: DocumentLineKind; nextInMemo: boolean } {
   if (isMemoDelimiter(lineText)) {
@@ -72,34 +77,104 @@ function addLineDecorations(builder: RangeSetBuilder<Decoration>, lineFrom: numb
   }
 }
 
-function addInlineDecorations(builder: RangeSetBuilder<Decoration>, lineFrom: number, lineText: string) {
+function normalizedSelector(value: string): string {
+  return value.includes('*') ? value : value.replace(/\.txt$/i, '') || 'main'
+}
+
+function selectorExists(selector: string, fileNames: ReadonlySet<string>): boolean {
+  return selector.endsWith('/*')
+    ? [...fileNames].some((fileName) => matchesViewSelector(fileName, selector))
+    : fileNames.has(selector)
+}
+
+function addRefDecoration(
+  decorations: InlineDecoration[],
+  from: number,
+  to: number,
+  selector: string,
+  fileNames: ReadonlySet<string> | undefined,
+) {
+  decorations.push({ from, to, decoration: fileNames === undefined || selectorExists(selector, fileNames) ? refMark : missingRefMark })
+}
+
+function addFileRefDecorations(
+  decorations: InlineDecoration[],
+  from: number,
+  key: string,
+  value: string,
+  fileNames: ReadonlySet<string> | undefined,
+) {
+  const valueFrom = from + key.length + 1
+  if (value.startsWith('{') && value.endsWith('}')) {
+    decorations.push({ from, to: valueFrom, decoration: refMark })
+    let offset = 1
+    for (const part of value.slice(1, -1).split(',')) {
+      const trimmed = part.trim()
+      if (trimmed) {
+        const start = valueFrom + offset + part.indexOf(trimmed)
+        addRefDecoration(decorations, start, start + trimmed.length, normalizedSelector(trimmed), fileNames)
+      }
+      offset += part.length + 1
+    }
+    return
+  }
+
+  const selector = parseViewRef(value)?.[0] ?? normalizedSelector(value)
+  addRefDecoration(decorations, from, valueFrom + value.length, selector, fileNames)
+}
+
+function addInlineDecorations(
+  builder: RangeSetBuilder<Decoration>,
+  lineFrom: number,
+  lineText: string,
+  fileNames: ReadonlySet<string> | undefined,
+) {
+  const decorations: InlineDecoration[] = []
   const dateMatch = dateLineRe.exec(lineText)
   const dow = dateMatch?.groups?.dow
   if (dow && dateMatch?.index !== undefined) {
     const dowStart = lineText.indexOf(dow, dateMatch.index)
-    builder.add(lineFrom + dowStart, lineFrom + dowStart + dow.length, Decoration.mark({ class: `cm-dow-${dow}` }))
+    decorations.push({
+      from: dowStart,
+      to: dowStart + dow.length,
+      decoration: Decoration.mark({ class: `cm-dow-${dow}` }),
+    })
   }
 
+  const refUrlRanges: Array<{ from: number; to: number }> = []
   for (const match of lineText.matchAll(tokenRe)) {
     const key = match.groups?.key ?? ''
     const val = match.groups?.val ?? ''
-    const from = lineFrom + (match.index ?? 0)
+    const from = match.index ?? 0
     const to = from + match[0].length
     if (
       (key === 'days' && !/^[月火水木金土日]+$|^\d+$/.test(val)) ||
       (key === 'hold' && !/^\d+$|^[月火水木金土日]$/.test(val)) ||
       (key === 'm' && parseEstimateMinutes(val) === undefined)
     ) {
-      builder.add(from, to, invalidAttrMark)
+      decorations.push({ from, to, decoration: invalidAttrMark })
     } else if (key === 'ref' || key === 'r') {
-      builder.add(from, to, isUrlRef(val) ? refUrlMark : refMark)
+      if (isUrlRef(val)) {
+        decorations.push({ from, to, decoration: refUrlMark })
+        refUrlRanges.push({ from: from + key.length + 1, to })
+      } else addFileRefDecorations(decorations, from, key, val, fileNames)
     } else {
-      builder.add(from, to, attrMark)
+      decorations.push({ from, to, decoration: attrMark })
     }
   }
+
+  for (const url of findHttpUrls(lineText)) {
+    if (!refUrlRanges.some((range) => url.from >= range.from && url.to <= range.to)) {
+      decorations.push({ from: url.from, to: url.to, decoration: refUrlMark })
+    }
+  }
+
+  decorations
+    .sort((a, b) => a.from - b.from || a.to - b.to)
+    .forEach((decoration) => builder.add(lineFrom + decoration.from, lineFrom + decoration.to, decoration.decoration))
 }
 
-function buildDecorations(view: EditorView): DecorationSet {
+function buildDecorations(view: EditorView, fileNames: ReadonlySet<string> | undefined): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>()
   const lineKinds = view.state.field(documentLineKindsField)
 
@@ -109,7 +184,7 @@ function buildDecorations(view: EditorView): DecorationSet {
       const lineText = line.text
       const kind = lineKinds[line.number - 1] ?? 'content'
       addLineDecorations(builder, line.from, lineText, kind)
-      addInlineDecorations(builder, line.from, lineText)
+      addInlineDecorations(builder, line.from, lineText, fileNames)
 
       if (line.to >= range.to || line.number >= view.state.doc.lines) break
       line = view.state.doc.line(line.number + 1)
@@ -119,21 +194,25 @@ function buildDecorations(view: EditorView): DecorationSet {
   return builder.finish()
 }
 
-export const editaskHighlight = ViewPlugin.fromClass(
-  class {
-    decorations: DecorationSet
+function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined) {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet
 
-    constructor(view: EditorView) {
-      this.decorations = buildDecorations(view)
-    }
-
-    update(update: ViewUpdate) {
-      if (update.docChanged || update.viewportChanged) {
-        this.decorations = buildDecorations(update.view)
+      constructor(view: EditorView) {
+        this.decorations = buildDecorations(view, fileNames)
       }
-    }
-  },
-  { decorations: (plugin) => plugin.decorations },
-)
 
-export const editaskHighlightExtensions = [documentLineKindsField, editaskHighlight]
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.viewportChanged) {
+          this.decorations = buildDecorations(update.view, fileNames)
+        }
+      }
+    },
+    { decorations: (plugin) => plugin.decorations },
+  )
+}
+
+export function editaskHighlightExtensions(fileNames?: ReadonlySet<string>) {
+  return [documentLineKindsField, createEditaskHighlight(fileNames)]
+}

@@ -670,6 +670,10 @@
   text-underline-offset: 2px;
 }
 
+.cm-editask-missing-ref {
+  color: #b3261e;
+}
+
 .cm-editask-invalid-attr {
   color: #b3261e;
 }
