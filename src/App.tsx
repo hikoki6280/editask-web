@@ -75,6 +75,11 @@ type FileContextMenu = { file: EditaskFileIndex; x: number; y: number }
 type ViewCursorTarget = { source: string; sourceLineNumber: number; column: number; id?: string }
 type ViewTask = SourcedTaskLine & { id: string }
 type ViewClipboardTask = Pick<ViewTask, 'line' | 'source'>
+type LineClipboard =
+  | { kind: 'text' }
+  | { kind: 'documentLine'; lines: string[] }
+  | { kind: 'viewTask'; tasks: ViewClipboardTask[] }
+  | null
 type RenderVirtualTasksOptions = {
   cursorTarget?: ViewCursorTarget
   refreshFilter?: boolean
@@ -408,7 +413,7 @@ function EditorApp() {
   const viewFilesRef = useRef(new Map<string, EditaskFile>())
   const viewBaseFilesRef = useRef(new Map<string, EditaskFile>())
   const nextViewTaskIdRef = useRef(0)
-  const viewClipboardRef = useRef<ViewClipboardTask[]>([])
+  const lineClipboardRef = useRef<LineClipboard>(null)
   const fileIndexRequestedForUserRef = useRef<string | null>(null)
   const [viewSpec] = useState(viewSpecFromHash)
   const viewOnly = viewSpec !== undefined
@@ -1123,10 +1128,34 @@ function EditorApp() {
   const copyViewTasks = useCallback((view: EditorView) => {
     const tasks = selectedViewTasks(view)
     if (tasks.length === 0) return true
-    viewClipboardRef.current = tasks.map(({ line, source }) => ({ line, source }))
+    const copiedTasks = tasks.map(({ line, source }) => ({ line, source }))
+    lineClipboardRef.current = { kind: 'viewTask', tasks: copiedTasks }
     void navigator.clipboard?.writeText(tasks.map((task) => task.line).join('\n')).catch(() => undefined)
     return true
   }, [selectedViewTasks])
+
+  const copyDocumentLine = useCallback((view: EditorView) => {
+    const line = view.state.doc.lineAt(view.state.selection.main.head).text
+    lineClipboardRef.current = { kind: 'documentLine', lines: [line] }
+    void navigator.clipboard?.writeText(line).catch(() => undefined)
+    return true
+  }, [])
+
+  const pasteDocumentLines = useCallback((view: EditorView) => {
+    const clipboard = lineClipboardRef.current
+    if (!clipboard || clipboard.kind === 'text') return false
+    const lines = clipboard.kind === 'viewTask' ? clipboard.tasks.map((task) => task.line) : clipboard.lines
+    if (lines.length === 0) return false
+
+    const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
+    const insert = `\n${lines.join('\n')}`
+    view.dispatch({
+      changes: { from: currentLine.to, to: currentLine.to, insert },
+      selection: { anchor: currentLine.to + insert.length },
+      scrollIntoView: true,
+    })
+    return true
+  }, [])
 
   const deleteViewTasks = useCallback((view: EditorView) => {
     const selectedTasks = selectedViewTasks(view)
@@ -1180,8 +1209,10 @@ function EditorApp() {
   }, [renderVirtualTasks, selectedViewTasks])
 
   const pasteViewTasks = useCallback((view: EditorView) => {
-    const copiedTasks = viewClipboardRef.current
-    if (copiedTasks.length === 0) return true
+    const clipboard = lineClipboardRef.current
+    if (!clipboard || clipboard.kind !== 'viewTask') return false
+    const copiedTasks = clipboard.tasks
+    if (copiedTasks.length === 0) return false
 
     const files = new Map(viewFilesRef.current)
     const pastedTasks: ViewTask[] = []
@@ -1218,6 +1249,134 @@ function EditorApp() {
         column: lastPastedTask.line.length,
         id: lastPastedTask.id,
       },
+    })
+    setTodayTaskSummary(summarizeViewFiles(files.values()))
+    setSaveState('dirty')
+    return true
+  }, [renderVirtualTasks])
+
+  const replaceViewTextRange = useCallback((view: EditorView, insertedText: string) => {
+    const selection = view.state.selection.main
+    const from = Math.min(selection.from, selection.to)
+    const to = Math.max(selection.from, selection.to)
+    const fromLine = view.state.doc.lineAt(from)
+    const toLine = view.state.doc.lineAt(to)
+    const firstIndex = fromLine.number - 1
+    const lastIndex = toLine.number - 1
+    const affectedTasks = visibleViewTasksRef.current.slice(firstIndex, lastIndex + 1)
+    if (affectedTasks.length === 0) return false
+
+    const prefix = fromLine.text.slice(0, from - fromLine.from)
+    const suffix = toLine.text.slice(to - toLine.from)
+    const parts = insertedText.replace(/\r\n|\r/g, '\n').split('\n')
+    const replacementLines =
+      parts.length === 1
+        ? [`${prefix}${parts[0]}${suffix}`]
+        : [`${prefix}${parts[0]}`, ...parts.slice(1, -1), `${parts.at(-1) ?? ''}${suffix}`]
+    const removesWholeLines =
+      insertedText.length === 0 &&
+      prefix.length === 0 &&
+      suffix.length === 0 &&
+      from === fromLine.from &&
+      to === toLine.to
+    const existingLineCount = removesWholeLines ? 0 : Math.min(replacementLines.length, affectedTasks.length)
+    const lineForTask = (line: string, fallbackTask: ViewTask): string => {
+      const parsed = parseTaskLine(line)
+      if (parsed.raw === undefined && parsed.date) return line
+      const fallback = parseTaskLine(fallbackTask.line)
+      if (fallback.raw !== undefined || !fallback.date) return line
+      return `${formatTaskLine({
+        date: fallback.date,
+        dow: fallback.dow,
+        desc: line.trim(),
+        attrs: {},
+      })} `
+    }
+
+    const files = new Map(viewFilesRef.current)
+    const updatedLines = new Map<string, string>()
+    for (let index = 0; index < existingLineCount; index += 1) {
+      const task = affectedTasks[index]
+      const source = files.get(task.source)
+      if (!source) continue
+      const line = lineForTask(replacementLines[index], task)
+      files.set(task.source, {
+        ...source,
+        content: replaceSourceTaskLine(source.content, task.sourceLineNumber, line),
+      })
+      updatedLines.set(task.id, line)
+    }
+
+    const deletedTasks = affectedTasks.slice(existingLineCount)
+    const deletedIds = new Set(deletedTasks.map((task) => task.id))
+    const deletedLineNumbersBySource = new Map<string, number[]>()
+    for (const task of [...deletedTasks].sort(
+      (a, b) => a.source.localeCompare(b.source, 'ja') || b.sourceLineNumber - a.sourceLineNumber,
+    )) {
+      const source = files.get(task.source)
+      if (!source) continue
+      files.set(task.source, {
+        ...source,
+        content: deleteSourceTaskLine(source.content, task.sourceLineNumber),
+      })
+      const deletedLines = deletedLineNumbersBySource.get(task.source) ?? []
+      deletedLines.push(task.sourceLineNumber)
+      deletedLineNumbersBySource.set(task.source, deletedLines)
+    }
+
+    const newTasks: ViewTask[] = []
+    let previousTask = existingLineCount > 0 ? affectedTasks[existingLineCount - 1] : undefined
+    for (const rawLine of replacementLines.slice(existingLineCount)) {
+      if (!previousTask) break
+      const source = files.get(previousTask.source)
+      if (!source) break
+      const line = lineForTask(rawLine, previousTask)
+      const sourceLineNumber = source.content.split(/\r\n|\n|\r/).length + 1
+      files.set(previousTask.source, {
+        ...source,
+        content: insertSourceTaskLine(source.content, Number.MAX_SAFE_INTEGER, line, false),
+      })
+      const task: ViewTask = {
+        id: `view-task-${nextViewTaskIdRef.current++}`,
+        line,
+        source: previousTask.source,
+        sourceLineNumber,
+      }
+      newTasks.push(task)
+      previousTask = task
+    }
+
+    const tasks = viewTasksRef.current
+      .filter((task) => !deletedIds.has(task.id))
+      .map((task) => ({
+        ...task,
+        line: updatedLines.get(task.id) ?? task.line,
+        sourceLineNumber:
+          task.sourceLineNumber -
+          (deletedLineNumbersBySource.get(task.source) ?? []).filter(
+            (lineNumber) => lineNumber < task.sourceLineNumber,
+          ).length,
+      }))
+    const lastExistingTask = existingLineCount > 0 ? affectedTasks[existingLineCount - 1] : undefined
+    const insertAfterId = lastExistingTask?.id
+    const insertAt = insertAfterId ? tasks.findIndex((task) => task.id === insertAfterId) + 1 : firstIndex
+    tasks.splice(Math.max(0, insertAt), 0, ...newTasks)
+    viewFilesRef.current = files
+
+    const cursorTask = newTasks.at(-1) ?? lastExistingTask
+    const cursorLine = cursorTask ? updatedLines.get(cursorTask.id) ?? cursorTask.line : ''
+    const cursorColumn = Math.max(0, cursorLine.length - suffix.length)
+    renderVirtualTasks(tasks, {
+      refreshFilter: false,
+      includeTaskIds: newTasks.map((task) => task.id),
+      cursorTarget: cursorTask
+        ? {
+            source: cursorTask.source,
+            sourceLineNumber: cursorTask.sourceLineNumber,
+            column: cursorColumn,
+            id: cursorTask.id,
+          }
+        : undefined,
     })
     setTodayTaskSummary(summarizeViewFiles(files.values()))
     setSaveState('dirty')
@@ -1770,25 +1929,6 @@ function EditorApp() {
               preventDefault: true,
             },
             {
-              key: 'Mod-c',
-              run: (view) => (viewOnly ? copyViewTasks(view) : false),
-              preventDefault: true,
-            },
-            {
-              key: 'Mod-x',
-              run: (view) => {
-                if (!viewOnly) return false
-                copyViewTasks(view)
-                return deleteViewTasks(view)
-              },
-              preventDefault: true,
-            },
-            {
-              key: 'Mod-v',
-              run: (view) => (viewOnly ? pasteViewTasks(view) : false),
-              preventDefault: true,
-            },
-            {
               key: 'Enter',
               run: (view) => (viewOnly ? insertViewTask(view) : false),
               preventDefault: true,
@@ -1862,7 +2002,34 @@ function EditorApp() {
             }
             return false
           },
-          keydown(event) {
+          keydown(event, view) {
+            const hasTextSelection = view.state.selection.ranges.some((range) => !range.empty)
+            const modifierPressed = event.ctrlKey || event.metaKey
+            const key = event.key.toLowerCase()
+            if (modifierPressed && key === 'c') {
+              if (hasTextSelection) {
+                lineClipboardRef.current = { kind: 'text' }
+                return false
+              }
+              event.preventDefault()
+              return viewOnlyRef.current ? copyViewTasks(view) : copyDocumentLine(view)
+            }
+            if (modifierPressed && key === 'v') {
+              if (hasTextSelection || lineClipboardRef.current?.kind === 'text') return false
+              const pasted = viewOnlyRef.current ? pasteViewTasks(view) : pasteDocumentLines(view)
+              if (!pasted) return false
+              event.preventDefault()
+              return true
+            }
+            if (modifierPressed && key === 'x') {
+              if (hasTextSelection || !viewOnlyRef.current) {
+                if (hasTextSelection) lineClipboardRef.current = { kind: 'text' }
+                return false
+              }
+              event.preventDefault()
+              copyViewTasks(view)
+              return deleteViewTasks(view)
+            }
             if (event.ctrlKey && event.key.toLowerCase() === 's') {
               event.preventDefault()
               if (saveStateRef.current === 'conflict') openConflictResolver()
@@ -1881,6 +2048,28 @@ function EditorApp() {
             }
             return false
           },
+          paste(event, view) {
+            // In an Execution view each displayed row can belong to a
+            // different file.  Let the browser handle ordinary documents,
+            // but route text pasted into this view back through the source
+            // mapping before replacing the virtual document.
+            if (!viewOnlyRef.current) return false
+            const text = event.clipboardData?.getData('text/plain')
+            if (text === undefined) return false
+            event.preventDefault()
+            lineClipboardRef.current = { kind: 'text' }
+            return replaceViewTextRange(view, text)
+          },
+          cut(event, view) {
+            if (!viewOnlyRef.current || !view.state.selection.ranges.some((range) => !range.empty)) {
+              return false
+            }
+            const selection = view.state.selection.main
+            event.clipboardData?.setData('text/plain', view.state.sliceDoc(selection.from, selection.to))
+            event.preventDefault()
+            lineClipboardRef.current = { kind: 'text' }
+            return replaceViewTextRange(view, '')
+          },
         }),
       ],
     })
@@ -1891,9 +2080,12 @@ function EditorApp() {
     }
   }, [
     closeFilter,
+    copyDocumentLine,
     copyViewTasks,
     deleteViewTasks,
+    pasteDocumentLines,
     pasteViewTasks,
+    replaceViewTextRange,
     openConflictResolver,
     openRef,
     openReference,
