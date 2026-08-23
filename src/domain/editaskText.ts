@@ -1,4 +1,5 @@
 ﻿import { splitDocumentRegions } from './documentStructure'
+import { classifyDocumentLines } from './documentStructure'
 import { isSeparatorLine } from './separatorLine'
 import { parseViewRef } from './viewRef'
 
@@ -39,6 +40,7 @@ export type TodayTaskSummary = {
 export type SourcedTaskLine = {
   line: string
   source: string
+  sourceLineNumber: number
 }
 
 const LINE_RE =
@@ -533,33 +535,42 @@ export function aggregateTaskLines(
 ): SourcedTaskLine[] {
   const tasks: Array<SourcedTaskLine & { task: Task }> = []
   for (const file of files) {
-    for (const region of splitDocumentRegions(file.content)) {
-      if (region.kind === 'memo') continue
-      for (const line of region.text.split(/\r?\n/)) {
-        const task = parseTaskLine(line)
-        if (
-          task.raw !== undefined ||
-          !task.date ||
-          task.end ||
-          compareDate(task.date, today) < 0 ||
-          isSeparatorLine(line)
-        ) {
-          continue
-        }
-        tasks.push({ line: formatTaskLine(task), source: file.name, task })
+    const lines = file.content.split(/\r\n|\n|\r/)
+    const lineKinds = classifyDocumentLines(file.content)
+    for (const [index, line] of lines.entries()) {
+      if (lineKinds[index] !== 'content') continue
+      const task = parseTaskLine(line)
+      if (
+        task.raw !== undefined ||
+        !task.date ||
+        (!task.end && compareDate(task.date, today) < 0) ||
+        isSeparatorLine(line)
+      ) {
+        continue
       }
+      tasks.push({ line: formatTaskLine(task), source: file.name, sourceLineNumber: index + 1, task })
     }
   }
 
   return tasks
     .sort((a, b) => {
+      // Keep the execution view aligned with the ordinary document order:
+      // today's completed tasks, unfinished tasks, then older completed tasks.
+      // A completed future task is treated like today's completed task here;
+      // normalizing an ordinary document moves it to today as well.
+      const section = (task: Task): number => {
+        if (!task.end) return 1
+        return compareDate(task.date!, today) < 0 ? 2 : 0
+      }
+      const sectionCompare = section(a.task) - section(b.task)
+      if (sectionCompare !== 0) return sectionCompare
       const dateCompare = compareDate(a.task.date!, b.task.date!)
       if (dateCompare !== 0) return dateCompare
       const descCompare = a.task.desc.trim().localeCompare(b.task.desc.trim(), 'ja')
       if (descCompare !== 0) return descCompare
       return a.source.localeCompare(b.source, 'ja')
     })
-    .map(({ line, source }) => ({ line, source }))
+    .map(({ line, source, sourceLineNumber }) => ({ line, source, sourceLineNumber }))
 }
 
 export function collectFileRefs(text: string): Set<string> {

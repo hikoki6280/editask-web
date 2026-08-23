@@ -465,11 +465,16 @@
   display: block;
   overflow: hidden;
   padding: 0 6px;
+  cursor: pointer;
   font-size: 10px;
   line-height: 1.5;
   text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cm-source-gutter:hover .cm-source-marker {
+  text-decoration: underline;
 }
 
 .user-label {

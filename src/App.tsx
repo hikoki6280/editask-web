@@ -36,6 +36,7 @@ import {
   loadViewFiles,
   renameFile,
   saveFile,
+  saveFilesWithRevision,
   subscribeFile,
   type EditaskFile,
   type EditaskFileIndex,
@@ -70,6 +71,7 @@ type DiffPreview = {
 type FileSort = 'updated' | 'name'
 type FileDisplay = 'all' | 'refs'
 type FileContextMenu = { file: EditaskFileIndex; x: number; y: number }
+type ViewCursorTarget = { source: string; sourceLineNumber: number; column: number }
 
 type FileTreeNode = {
   label: string
@@ -182,6 +184,33 @@ function viewUrl(spec: string): string {
 
 function sourceMapForTasks(tasks: SourcedTaskLine[]): Map<number, string> {
   return new Map(tasks.map((task, index) => [index + 1, task.source]))
+}
+
+function visibleViewTasks(tasks: SourcedTaskLine[], query: string): SourcedTaskLine[] {
+  const needle = query.trim()
+  return needle ? tasks.filter((task) => task.line.includes(needle)) : tasks
+}
+
+function summarizeViewFiles(files: Iterable<EditaskFile>) {
+  let remaining = 0
+  let completed = 0
+  let estimatedMinutes = 0
+  for (const file of files) {
+    const summary = summarizeTodayTasks(file.content)
+    remaining += summary.remaining
+    completed += summary.completed
+    estimatedMinutes += summary.estimatedMinutes
+  }
+  return { remaining, completed, estimatedMinutes }
+}
+
+function replaceSourceTaskLine(content: string, lineNumber: number, line: string, nextLine?: string): string {
+  const newline = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n'
+  const lines = content.split(/\r\n|\n|\r/)
+  if (lineNumber < 1 || lineNumber > lines.length) return content
+  lines[lineNumber - 1] = line
+  if (nextLine) lines.push(nextLine)
+  return lines.join(newline)
 }
 
 function buildLineDiffPreview(localText: string, remoteText: string, maxLines = 8): DiffPreview {
@@ -330,6 +359,7 @@ function EditorApp() {
   const fileNameRef = useRef(fileNameFromHash())
   const filterActiveRef = useRef(false)
   const filterOpenRef = useRef(false)
+  const filterQueryRef = useRef('')
   const saveStateRef = useRef<SaveState>('idle')
   const skipNextFilterEffectRef = useRef(false)
   const parkedTextRef = useRef('')
@@ -338,6 +368,9 @@ function EditorApp() {
   const readOnlyCompartment = useRef(new Compartment())
   const refHighlightCompartment = useRef(new Compartment())
   const viewTasksRef = useRef<SourcedTaskLine[]>([])
+  const visibleViewTasksRef = useRef<SourcedTaskLine[]>([])
+  const viewFilesRef = useRef(new Map<string, EditaskFile>())
+  const viewBaseFilesRef = useRef(new Map<string, EditaskFile>())
   const fileIndexRequestedForUserRef = useRef<string | null>(null)
   const [viewSpec] = useState(viewSpecFromHash)
   const viewOnly = viewSpec !== undefined
@@ -390,11 +423,21 @@ function EditorApp() {
   }, [filterOpen])
 
   useEffect(() => {
+    filterQueryRef.current = filterQuery
+  }, [filterQuery])
+
+  useEffect(() => {
     saveStateRef.current = saveState
   }, [saveState])
 
   const statusLabel = useMemo(() => {
-    if (viewOnly) return 'View only'
+    if (viewOnly) {
+      if (saveState === 'dirty') return 'Unsaved'
+      if (saveState === 'saving') return 'Saving'
+      if (saveState === 'saved') return 'Saved'
+      if (saveState === 'error') return 'Error'
+      return 'Execution view'
+    }
     if (saveState === 'dirty') return 'Unsaved'
     if (saveState === 'saving') return 'Saving'
     if (saveState === 'saved') return 'Saved'
@@ -598,6 +641,33 @@ function EditorApp() {
     }
   }, [])
 
+  const renderVirtualTasks = useCallback((tasks: SourcedTaskLine[], cursorTarget?: ViewCursorTarget) => {
+    viewTasksRef.current = tasks
+    const visible = visibleViewTasks(tasks, filterActiveRef.current ? filterQueryRef.current : '')
+    visibleViewTasksRef.current = visible
+    const content = visible.map((task) => task.line).join('\n')
+    const targetIndex = cursorTarget
+      ? visible.findIndex(
+          (task) => task.source === cursorTarget.source && task.sourceLineNumber === cursorTarget.sourceLineNumber,
+        )
+      : -1
+    const selection =
+      targetIndex >= 0
+        ? {
+            anchor:
+              visible.slice(0, targetIndex).reduce((position, task) => position + task.line.length + 1, 0) +
+              Math.min(cursorTarget?.column ?? 0, visible[targetIndex]?.line.length ?? 0),
+          }
+        : undefined
+    editorView.current?.dispatch({
+      changes: { from: 0, to: editorView.current.state.doc.length, insert: content },
+      ...(selection ? { selection, scrollIntoView: true } : {}),
+    })
+    setViewSources(sourceMapForTasks(visible))
+    setCurrentFileRefs(collectFileRefs(tasks.map((task) => task.line).join('\n')))
+    if (filterActiveRef.current) setFilterVisibleCount(visible.length)
+  }, [])
+
   const loadVirtualView = useCallback(async () => {
     const currentUser = userRef.current
     const selectors = viewSpec ? parseViewRef(viewSpec) : undefined
@@ -609,7 +679,6 @@ function EditorApp() {
     try {
       const files = await loadViewFiles(db, currentUser.uid, selectors)
       const tasks = aggregateTaskLines(files)
-      const content = tasks.map((task) => task.line).join('\n')
       parkedTextRef.current = ''
       filterActiveRef.current = false
       filterOpenRef.current = false
@@ -617,24 +686,56 @@ function EditorApp() {
       setFilterOpen(false)
       setFilterQuery('')
       setFilterVisibleCount(null)
-      editorView.current?.dispatch({
-        changes: { from: 0, to: editorView.current.state.doc.length, insert: content },
-      })
-      viewTasksRef.current = tasks
-      setViewSources(sourceMapForTasks(tasks))
-      setTodayTaskSummary(summarizeTodayTasks(content))
-      setCurrentFileRefs(collectFileRefs(content))
+      viewFilesRef.current = new Map(files.map((file) => [file.name, { ...file }]))
+      viewBaseFilesRef.current = new Map(files.map((file) => [file.name, { ...file }]))
+      renderVirtualTasks(tasks)
+      setTodayTaskSummary(summarizeViewFiles(files))
       setSaveState('idle')
     } catch {
       setSaveState('error')
     }
-  }, [viewSpec])
+  }, [renderVirtualTasks, viewSpec])
+
+  const saveVirtualView = useCallback(async () => {
+    const currentUser = userRef.current
+    if (!db || !currentUser) return
+
+    const changedFiles = [...viewFilesRef.current.values()].filter(
+      (file) => viewBaseFilesRef.current.get(file.name)?.content !== file.content,
+    )
+    if (changedFiles.length === 0) {
+      setSaveState('idle')
+      return
+    }
+
+    setSaveState('saving')
+    try {
+      await saveFilesWithRevision(db, currentUser.uid, changedFiles)
+      changedFiles.forEach((file) => {
+        const saved = { ...file, revision: file.revision + 1 }
+        viewFilesRef.current.set(file.name, saved)
+        viewBaseFilesRef.current.set(file.name, { ...saved })
+      })
+      // Ctrl+Q only records start/end times.  Apply the usual task ordering
+      // once for the batch when it is saved, rather than moving a row after
+      // every individual completion.
+      renderVirtualTasks(aggregateTaskLines([...viewFilesRef.current.values()]))
+      setTodayTaskSummary(summarizeViewFiles(viewFilesRef.current.values()))
+      setSaveState('saved')
+    } catch {
+      setSaveState('error')
+    }
+  }, [renderVirtualTasks])
 
   const saveCurrentFile = useCallback(async () => {
     const currentUser = userRef.current
     const currentFileName = fileNameRef.current
     const view = editorView.current
-    if (viewOnly || !db || !currentUser || !view) return
+    if (viewOnly) {
+      await saveVirtualView()
+      return
+    }
+    if (!db || !currentUser || !view) return
 
     setSaveState('saving')
     const editorText = view.state.doc.toString()
@@ -676,7 +777,7 @@ function EditorApp() {
     } catch {
       setSaveState('error')
     }
-  }, [captureCursorRestoreTarget, viewOnly])
+  }, [captureCursorRestoreTarget, saveVirtualView, viewOnly])
 
   const applyFilterParts = useCallback((parts: FilterParts, restore?: CursorRestoreTarget) => {
     parkedTextRef.current = parts.parkedText
@@ -701,18 +802,11 @@ function EditorApp() {
 
   const applyViewFilter = useCallback((query: string) => {
     const needle = query.trim()
-    const tasks = needle
-      ? viewTasksRef.current.filter((task) => task.line.includes(needle))
-      : viewTasksRef.current
-    const content = tasks.map((task) => task.line).join('\n')
     filterActiveRef.current = Boolean(needle)
     setFilterActive(Boolean(needle))
-    setFilterVisibleCount(needle ? tasks.length : null)
-    editorView.current?.dispatch({
-      changes: { from: 0, to: editorView.current.state.doc.length, insert: content },
-    })
-    setViewSources(sourceMapForTasks(tasks))
-  }, [])
+    setFilterVisibleCount(needle ? visibleViewTasks(viewTasksRef.current, needle).length : null)
+    renderVirtualTasks(viewTasksRef.current)
+  }, [renderVirtualTasks])
 
   const applyFilter = useCallback(
     (query: string) => {
@@ -761,16 +855,13 @@ function EditorApp() {
     }
 
     if (viewOnly) {
-      const tasks = viewTasksRef.current
-      const content = tasks.map((task) => task.line).join('\n')
       filterActiveRef.current = false
       filterOpenRef.current = false
       setFilterOpen(false)
       setFilterQuery('')
       setFilterActive(false)
       setFilterVisibleCount(null)
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: content } })
-      setViewSources(sourceMapForTasks(tasks))
+      renderVirtualTasks(viewTasksRef.current)
       view.focus()
       return
     }
@@ -807,7 +898,7 @@ function EditorApp() {
     restoreCursorOffsetInScroller(view, restorePosition, restoreOffset)
     setSaveState((state) => (state === 'saving' || state === 'conflict' ? state : 'dirty'))
     view.focus()
-  }, [captureCursorRestoreTarget, viewOnly])
+  }, [captureCursorRestoreTarget, renderVirtualTasks, viewOnly])
 
   const openFilter = useCallback(() => {
     const view = editorView.current
@@ -891,8 +982,91 @@ function EditorApp() {
     return openSearchPanel(view)
   }, [])
 
+  const toggleViewTaskStartEnd = useCallback((view: EditorView) => {
+    const lineNumbers = new Set<number>()
+    if (view.state.selection.ranges.some((range) => !range.empty)) {
+      view.state.selection.ranges.forEach((range) => {
+        const first = view.state.doc.lineAt(range.from).number
+        const last = view.state.doc.lineAt(range.to).number
+        for (let lineNumber = first; lineNumber <= last; lineNumber += 1) lineNumbers.add(lineNumber)
+      })
+    } else {
+      lineNumbers.add(view.state.doc.lineAt(view.state.selection.main.head).number)
+    }
+
+    const mainLine = view.state.doc.lineAt(view.state.selection.main.head)
+    const mainTask = visibleViewTasksRef.current[mainLine.number - 1]
+    const cursorTarget = mainTask
+      ? { source: mainTask.source, sourceLineNumber: mainTask.sourceLineNumber, column: view.state.selection.main.head - mainLine.from }
+      : undefined
+    let changed = false
+    const files = new Map(viewFilesRef.current)
+    const selectedTasks = [...lineNumbers]
+      .map((lineNumber) => visibleViewTasksRef.current[lineNumber - 1])
+      .filter((task): task is SourcedTaskLine => Boolean(task))
+      .sort(
+        (a, b) =>
+          a.source.localeCompare(b.source, 'ja') || a.sourceLineNumber - b.sourceLineNumber,
+      )
+    const updatedLines = new Map<string, string>()
+    const insertedTasks: SourcedTaskLine[] = []
+    const insertedAfterBySource = new Map<string, number[]>()
+    const sourceTaskKey = (task: Pick<SourcedTaskLine, 'source' | 'sourceLineNumber'>) =>
+      `${task.source}\u0000${task.sourceLineNumber}`
+
+    for (const task of selectedTasks) {
+      if (!task) continue
+      const source = files.get(task.source)
+      if (!source) continue
+      const result = toggleTaskStartEndLineWithNext(task.line)
+      if (result.line === task.line && !result.nextLine) continue
+      const priorInsertions = insertedAfterBySource.get(task.source) ?? []
+      const shiftedLineNumber = task.sourceLineNumber + priorInsertions.length
+      files.set(task.source, {
+        ...source,
+        content: replaceSourceTaskLine(source.content, shiftedLineNumber, result.line, result.nextLine),
+      })
+      updatedLines.set(sourceTaskKey(task), result.line)
+      if (result.nextLine) {
+        priorInsertions.push(task.sourceLineNumber)
+        insertedAfterBySource.set(task.source, priorInsertions)
+        insertedTasks.push({
+          line: result.nextLine,
+          source: task.source,
+          sourceLineNumber: shiftedLineNumber + 1,
+        })
+      }
+      changed = true
+    }
+
+    if (!changed) return true
+    viewFilesRef.current = files
+    const shiftedLineNumber = (task: SourcedTaskLine) =>
+      task.sourceLineNumber +
+      (insertedAfterBySource.get(task.source) ?? []).filter((lineNumber) => lineNumber < task.sourceLineNumber)
+        .length
+    const tasks = viewTasksRef.current.map((task) => ({
+      ...task,
+      line: updatedLines.get(sourceTaskKey(task)) ?? task.line,
+      sourceLineNumber: shiftedLineNumber(task),
+    }))
+    // Do not sort while recording a start/end time: this mirrors ordinary
+    // editing, where Ctrl+Q changes only the line text until Ctrl+S.
+    renderVirtualTasks([...tasks, ...insertedTasks], cursorTarget && {
+      ...cursorTarget,
+      sourceLineNumber:
+        cursorTarget.sourceLineNumber +
+        (insertedAfterBySource.get(cursorTarget.source) ?? []).filter(
+          (lineNumber) => lineNumber < cursorTarget.sourceLineNumber,
+        ).length,
+    })
+    setTodayTaskSummary(summarizeViewFiles(files.values()))
+    setSaveState('dirty')
+    return true
+  }, [renderVirtualTasks])
+
   const toggleCurrentLineStartEnd = useCallback((view: EditorView) => {
-    if (viewOnly) return true
+    if (viewOnly) return toggleViewTaskStartEnd(view)
     if (view.state.selection.ranges.some((range) => !range.empty)) {
       const selectionSnapshot = view.state.selection.ranges.map((range) => {
         const positionToLineColumn = (position: number) => {
@@ -968,7 +1142,7 @@ function EditorApp() {
       selection: { anchor: line.from + Math.min(result.line.length, view.state.selection.main.head - line.from) },
     })
     return true
-  }, [viewOnly])
+  }, [toggleViewTaskStartEnd, viewOnly])
 
   const shiftSelectedTaskDates = useCallback((view: EditorView, deltaDays: number) => {
     if (viewOnly) return true
@@ -1195,7 +1369,7 @@ function EditorApp() {
         sourceGutterCompartment.current.of([]),
         readOnlyCompartment.current.of([
           EditorState.readOnly.of(viewOnly),
-          EditorView.editable.of(!viewOnly),
+          EditorView.editable.of(true),
         ]),
         refHighlightCompartment.current.of(editaskHighlightExtensions()),
         Prec.highest(
@@ -1267,7 +1441,6 @@ function EditorApp() {
           keydown(event) {
             if (event.ctrlKey && event.key.toLowerCase() === 's') {
               event.preventDefault()
-              if (viewOnly) return true
               if (saveStateRef.current === 'conflict') openConflictResolver()
               else void saveCurrentFile()
               return true
@@ -1308,14 +1481,14 @@ function EditorApp() {
     if (!view) return
     view.dispatch({
       effects: [
-        sourceGutterCompartment.current.reconfigure(viewOnly ? sourceGutter(viewSources) : []),
+        sourceGutterCompartment.current.reconfigure(viewOnly ? sourceGutter(viewSources, openFileInNewTab) : []),
         readOnlyCompartment.current.reconfigure([
           EditorState.readOnly.of(viewOnly),
-          EditorView.editable.of(!viewOnly),
+          EditorView.editable.of(true),
         ]),
       ],
     })
-  }, [filterActive, viewOnly, viewSources])
+  }, [filterActive, openFileInNewTab, viewOnly, viewSources])
 
   useEffect(() => {
     const view = editorView.current
@@ -1573,7 +1746,7 @@ function EditorApp() {
               }
               if (saveState === 'dirty' || saveState === 'error') void saveCurrentFile()
             }}
-            disabled={viewOnly || (saveState !== 'dirty' && saveState !== 'error' && saveState !== 'conflict')}
+            disabled={saveState !== 'dirty' && saveState !== 'error' && saveState !== 'conflict'}
             title="Save"
           >
             {statusLabel}
@@ -1586,11 +1759,9 @@ function EditorApp() {
         </div>
         <div className="session-controls">
           <span className="user-label">{user?.displayName ?? user?.email}</span>
-          {!viewOnly && (
-            <button type="button" onClick={doneCurrentLine}>
-              Done
-            </button>
-          )}
+          <button type="button" onClick={doneCurrentLine}>
+            Done
+          </button>
           <button type="button" onClick={exportCurrentFile}>
             Export
           </button>

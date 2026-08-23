@@ -194,6 +194,32 @@ export async function saveFile(
   await batch.commit()
 }
 
+export async function saveFilesWithRevision(
+  db: Firestore,
+  uid: string,
+  files: Array<Pick<EditaskFile, 'name' | 'content' | 'revision'>>,
+): Promise<void> {
+  await runTransaction(db, async (transaction) => {
+    const snapshots = await Promise.all(files.map((file) => transaction.get(fileDoc(db, uid, file.name))))
+    if (snapshots.some((snapshot, index) => !snapshot.exists() || Number(snapshot.data().revision ?? 0) !== files[index].revision)) {
+      throw new Error('View source file changed')
+    }
+
+    files.forEach((file, index) => {
+      const snapshot = snapshots[index]
+      if (!snapshot) throw new Error('View source file changed')
+      const revision = Number(snapshot.data()?.revision ?? 0) + 1
+      transaction.set(fileDoc(db, uid, file.name), {
+        name: file.name,
+        content: file.content,
+        revision,
+        updatedAt: serverTimestamp(),
+      })
+      transaction.set(fileIndexDoc(db, uid, file.name), { name: file.name, updatedAt: serverTimestamp() }, { merge: true })
+    })
+  })
+}
+
 export async function renameFile(db: Firestore, uid: string, fromName: string, toName: string): Promise<void> {
   if (fromName === toName) return
 

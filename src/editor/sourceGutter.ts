@@ -18,7 +18,7 @@ class SourceMarker extends GutterMarker {
   }
 }
 
-export function sourceGutter(sources: Map<number, string>): Extension {
+export function sourceGutter(sources: Map<number, string>, onOpenSource?: (source: string) => void): Extension {
   return gutter({
     class: 'cm-source-gutter',
     markers(view) {
@@ -31,5 +31,19 @@ export function sourceGutter(sources: Map<number, string>): Extension {
       }
       return markers.finish()
     },
+    ...(onOpenSource
+      ? {
+          domEventHandlers: {
+            mousedown(view, line, event) {
+              if (!(event.target instanceof Element)) return false
+              const source = sources.get(view.state.doc.lineAt(line.from).number)
+              if (!source) return false
+              event.preventDefault()
+              onOpenSource(source)
+              return true
+            },
+          },
+        }
+      : {}),
   })
 }

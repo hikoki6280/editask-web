@@ -152,13 +152,13 @@ describe('collectFileRefs', () => {
 })
 
 describe('aggregateTaskLines', () => {
-  it('sorts incomplete tasks from today onward and preserves their source', () => {
+  it('sorts today\'s done tasks, todos, then older done tasks and preserves their source', () => {
     const tasks = aggregateTaskLines([
       { name: 'home/b', content: `            2026/06/27 ${SAT} later` },
       {
         name: 'home/a',
         content: [
-          `            2026/06/25 ${THU} past`,
+          `10:00 10:30 2026/06/25 ${THU} past done`,
           `10:00 10:30 2026/06/26 ${FRI} done`,
           `            2026/06/26 ${FRI} earlier`,
           `            2026/06/26 ${FRI} -- section`,
@@ -167,8 +167,10 @@ describe('aggregateTaskLines', () => {
     ], { year: 2026, month: 6, day: 26 })
 
     expect(tasks).toEqual([
-      { line: `            2026/06/26 ${FRI} earlier`, source: 'home/a' },
-      { line: `            2026/06/27 ${SAT} later`, source: 'home/b' },
+      { line: `10:00 10:30 2026/06/26 ${FRI} done`, source: 'home/a', sourceLineNumber: 2 },
+      { line: `            2026/06/26 ${FRI} earlier`, source: 'home/a', sourceLineNumber: 3 },
+      { line: `            2026/06/27 ${SAT} later`, source: 'home/b', sourceLineNumber: 1 },
+      { line: `10:00 10:30 2026/06/25 ${THU} past done`, source: 'home/a', sourceLineNumber: 1 },
     ])
   })
 })
