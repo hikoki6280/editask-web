@@ -1934,6 +1934,24 @@ function EditorApp() {
               preventDefault: true,
             },
             {
+              key: 'Backspace',
+              run: (view) => {
+                if (!viewOnlyRef.current || !view.state.selection.ranges.some((range) => !range.empty)) {
+                  return false
+                }
+                return replaceViewTextRange(view, '')
+              },
+            },
+            {
+              key: 'Delete',
+              run: (view) => {
+                if (!viewOnlyRef.current || !view.state.selection.ranges.some((range) => !range.empty)) {
+                  return false
+                }
+                return replaceViewTextRange(view, '')
+              },
+            },
+            {
               key: 'Mod-q',
               run: toggleCurrentLineStartEnd,
               preventDefault: true,
