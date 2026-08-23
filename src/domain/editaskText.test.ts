@@ -10,6 +10,7 @@ import {
   parseEstimateMinutes,
   shiftTaskDateLine,
   summarizeTodayTasks,
+  taskDisplaySection,
   toggleTaskStartEndLine,
   toggleTaskStartEndLineWithNext,
 } from './editaskText'
@@ -131,6 +132,23 @@ describe('parseEstimateMinutes', () => {
     expect(parseEstimateMinutes('h10m')).toBeUndefined()
     expect(parseEstimateMinutes('2.5h')).toBeUndefined()
     expect(parseEstimateMinutes('abc')).toBeUndefined()
+  })
+})
+
+describe('taskDisplaySection', () => {
+  it('groups lines as today done, today todo, future todo, and past done', () => {
+    const today = { year: 2026, month: 6, day: 26 }
+    expect(taskDisplaySection(`09:10 10:20 2026/06/26 ${FRI} done`, today)).toBe('todayDone')
+    expect(taskDisplaySection(`            2026/06/26 ${FRI} todo`, today)).toBe('todayTodo')
+    expect(taskDisplaySection(`            2026/06/27 ${SAT} later`, today)).toBe('futureTodo')
+    expect(taskDisplaySection(`09:10 10:20 2026/06/25 ${THU} old done`, today)).toBe('pastDone')
+  })
+
+  it('uses the save-time grouping for past todos and future done tasks', () => {
+    const today = { year: 2026, month: 6, day: 26 }
+    expect(taskDisplaySection(`            2026/06/25 ${THU} overdue`, today)).toBe('todayTodo')
+    expect(taskDisplaySection(`09:10 10:20 2026/06/27 ${SAT} early done`, today)).toBe('todayDone')
+    expect(taskDisplaySection(`            2026/06/26 ${FRI} -- divider`, today)).toBeUndefined()
   })
 })
 

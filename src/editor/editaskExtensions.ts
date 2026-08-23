@@ -1,7 +1,13 @@
 ﻿import { RangeSetBuilder, StateField, type Text } from '@codemirror/state'
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { isMemoDelimiter, type DocumentLineKind } from '../domain/documentStructure'
-import { isCompletedTaskLine, isStartedTaskLine, isUrlRef, parseEstimateMinutes } from '../domain/editaskText'
+import {
+  isCompletedTaskLine,
+  isStartedTaskLine,
+  isUrlRef,
+  parseEstimateMinutes,
+  taskDisplaySection,
+} from '../domain/editaskText'
 import { findHttpUrls } from '../domain/httpUrls'
 import { isSeparatorLine } from '../domain/separatorLine'
 import { matchesViewSelector, parseViewRef } from '../domain/viewRef'
@@ -15,6 +21,7 @@ const separatorLine = Decoration.line({ class: 'cm-editask-separator' })
 const memoLine = Decoration.line({ class: 'cm-editask-memo' })
 const completedLine = Decoration.line({ class: 'cm-editask-completed' })
 const startedLine = Decoration.line({ class: 'cm-editask-started' })
+const automaticSectionLine = Decoration.line({ class: 'cm-editask-auto-section' })
 
 const tokenRe = /\b(?<key>rep|days|hold|m|ref|r):(?<val>\S+)/g
 const dateLineRe =
@@ -59,7 +66,13 @@ const documentLineKindsField = StateField.define<DocumentLineKind[]>({
   },
 })
 
-function addLineDecorations(builder: RangeSetBuilder<Decoration>, lineFrom: number, lineText: string, kind: DocumentLineKind) {
+function addLineDecorations(
+  builder: RangeSetBuilder<Decoration>,
+  lineFrom: number,
+  lineText: string,
+  kind: DocumentLineKind,
+  automaticSectionStart: boolean,
+) {
   if (kind !== 'content') {
     builder.add(lineFrom, lineFrom, memoLine)
   }
@@ -75,6 +88,29 @@ function addLineDecorations(builder: RangeSetBuilder<Decoration>, lineFrom: numb
   if (kind === 'content' && isSeparatorLine(lineText)) {
     builder.add(lineFrom, lineFrom, separatorLine)
   }
+
+  if (automaticSectionStart) {
+    builder.add(lineFrom, lineFrom, automaticSectionLine)
+  }
+}
+
+function automaticSectionStarts(doc: Text, lineKinds: DocumentLineKind[]): Set<number> {
+  const starts = new Set<number>()
+  let previousSection: ReturnType<typeof taskDisplaySection> | undefined
+  for (let lineNumber = 1; lineNumber <= doc.lines; lineNumber += 1) {
+    if (lineKinds[lineNumber - 1] !== 'content') {
+      previousSection = undefined
+      continue
+    }
+    const section = taskDisplaySection(doc.line(lineNumber).text)
+    if (!section) {
+      previousSection = undefined
+      continue
+    }
+    if (previousSection !== undefined && previousSection !== section) starts.add(lineNumber)
+    previousSection = section
+  }
+  return starts
 }
 
 function normalizedSelector(value: string): string {
@@ -177,13 +213,14 @@ function addInlineDecorations(
 function buildDecorations(view: EditorView, fileNames: ReadonlySet<string> | undefined): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>()
   const lineKinds = view.state.field(documentLineKindsField)
+  const sectionStarts = automaticSectionStarts(view.state.doc, lineKinds)
 
   for (const range of view.visibleRanges) {
     let line = view.state.doc.lineAt(range.from)
     while (line.from <= range.to) {
       const lineText = line.text
       const kind = lineKinds[line.number - 1] ?? 'content'
-      addLineDecorations(builder, line.from, lineText, kind)
+      addLineDecorations(builder, line.from, lineText, kind, sectionStarts.has(line.number))
       addInlineDecorations(builder, line.from, lineText, fileNames)
 
       if (line.to >= range.to || line.number >= view.state.doc.lines) break

@@ -227,6 +227,23 @@ export function formatTaskLine(task: Task): string {
   return parts.filter((part) => part !== '').join(' ')
 }
 
+export type TaskDisplaySection = 'todayDone' | 'todayTodo' | 'futureTodo' | 'pastDone'
+
+// This is the display grouping used by both ordinary files and execution views.
+// It intentionally mirrors the date adjustments applied by sortTasks on save.
+export function taskDisplaySection(
+  line: string,
+  today = todayJst(),
+): TaskDisplaySection | undefined {
+  if (isSeparatorLine(line)) return undefined
+  const task = parseTaskLine(line)
+  if (task.raw !== undefined || !task.date) return undefined
+
+  const dateCompare = compareDate(task.date, today)
+  if (task.end) return dateCompare < 0 ? 'pastDone' : 'todayDone'
+  return dateCompare > 0 ? 'futureTodo' : 'todayTodo'
+}
+
 function nearestFutureDate(month: number, day: number, today: DateOnly): DateOnly | undefined {
   for (let offset = 0; offset < 5; offset += 1) {
     const candidate = parseDate(

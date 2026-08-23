@@ -431,6 +431,57 @@
   gap: 8px;
 }
 
+.session-overflow {
+  position: relative;
+}
+
+.session-overflow-button {
+  display: grid;
+  width: 30px;
+  min-height: 30px;
+  place-items: center;
+  padding: 0;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.session-controls .session-overflow-button {
+  width: 30px;
+}
+
+.session-overflow-menu {
+  position: absolute;
+  z-index: 8;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 112px;
+  overflow: hidden;
+  border: 1px solid #cfd6df;
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 5px 14px rgba(32, 33, 36, 0.2);
+}
+
+.session-overflow-menu button {
+  width: 100%;
+  min-height: 32px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 5px 10px;
+  color: #202124;
+  text-align: left;
+}
+
+.session-overflow-menu button:hover {
+  background: #f1f3f6;
+}
+
+.session-overflow-menu .session-overflow-logout {
+  border-top: 1px solid #e2e7ef;
+  color: #b3261e;
+}
+
 .app-icon {
   width: 24px;
   height: 24px;
@@ -473,7 +524,7 @@
   white-space: nowrap;
 }
 
-.cm-source-gutter:hover .cm-source-marker {
+.cm-source-marker:hover {
   text-decoration: underline;
 }
 
@@ -567,6 +618,87 @@
 .conflict-diff h3 {
   margin: 0 0 6px;
   font-size: 13px;
+}
+
+.today-progress {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.today-progress-bar {
+  display: inline-block;
+  width: 112px;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #e1e6eb;
+}
+
+.today-progress-completed {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: #4f8a68;
+  transition: width 160ms ease-out;
+}
+
+.work-forecast {
+  margin-left: 8px;
+}
+
+.shortcut-help {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.shortcut-help-button {
+  display: grid;
+  width: 24px;
+  min-height: 24px;
+  place-items: center;
+  border-radius: 999px;
+  padding: 0;
+  color: #5f6368;
+  font-weight: 700;
+}
+
+.shortcut-help-popover {
+  position: absolute;
+  z-index: 8;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: max-content;
+  max-width: min(300px, calc(100vw - 24px));
+  border: 1px solid #cfd6df;
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 5px 14px rgba(32, 33, 36, 0.2);
+  padding: 8px 10px;
+  color: #202124;
+}
+
+.shortcut-help-popover dl {
+  display: grid;
+  margin: 0;
+  gap: 5px;
+}
+
+.shortcut-help-popover dl > div {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 12px;
+}
+
+.shortcut-help-popover dt {
+  color: #4d5bd1;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.shortcut-help-popover dd {
+  margin: 0;
 }
 
 .conflict-file-option {
@@ -690,6 +822,10 @@
   font-weight: 600;
 }
 
+.cm-line.cm-editask-auto-section {
+  border-top: 1px solid #cfd6df;
+}
+
 .cm-line.cm-editask-completed {
   color: #8a8f98;
 }
@@ -748,10 +884,29 @@
     align-items: normal;
   }
 
+  .today-progress {
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+
+  .work-forecast {
+    margin-left: 0;
+  }
+
+  .shortcut-help-popover {
+    right: auto;
+    left: 0;
+  }
+
   .file-name-label,
   .file-controls button,
   .session-controls button {
     width: 100%;
+  }
+
+  .session-overflow-menu {
+    right: auto;
+    left: 0;
   }
 
   .file-controls .sidebar-toggle {

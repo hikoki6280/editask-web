@@ -1,5 +1,5 @@
-import { Compartment, EditorSelection, EditorState, Prec, type Extension } from '@codemirror/state'
-import { keymap } from '@codemirror/view'
+import { Annotation, Compartment, EditorSelection, EditorState, Prec, type Extension } from '@codemirror/state'
+import { keymap, type ViewUpdate } from '@codemirror/view'
 import { closeSearchPanel, openSearchPanel, searchPanelOpen, selectNextOccurrence } from '@codemirror/search'
 import { basicSetup, EditorView } from 'codemirror'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -14,6 +14,7 @@ import { findHttpUrls } from './domain/httpUrls'
 import {
   aggregateTaskLines,
   collectFileRefs,
+  formatTaskLine,
   getRefValueFromLine,
   formatWorkForecast,
   isUrlRef,
@@ -71,7 +72,16 @@ type DiffPreview = {
 type FileSort = 'updated' | 'name'
 type FileDisplay = 'all' | 'refs'
 type FileContextMenu = { file: EditaskFileIndex; x: number; y: number }
-type ViewCursorTarget = { source: string; sourceLineNumber: number; column: number }
+type ViewCursorTarget = { source: string; sourceLineNumber: number; column: number; id?: string }
+type ViewTask = SourcedTaskLine & { id: string }
+type ViewClipboardTask = Pick<ViewTask, 'line' | 'source'>
+type RenderVirtualTasksOptions = {
+  cursorTarget?: ViewCursorTarget
+  refreshFilter?: boolean
+  includeTaskIds?: string[]
+}
+
+const virtualDocumentChange = Annotation.define<boolean>()
 
 type FileTreeNode = {
   label: string
@@ -186,7 +196,7 @@ function sourceMapForTasks(tasks: SourcedTaskLine[]): Map<number, string> {
   return new Map(tasks.map((task, index) => [index + 1, task.source]))
 }
 
-function visibleViewTasks(tasks: SourcedTaskLine[], query: string): SourcedTaskLine[] {
+function visibleViewTasks<T extends SourcedTaskLine>(tasks: T[], query: string): T[] {
   const needle = query.trim()
   return needle ? tasks.filter((task) => task.line.includes(needle)) : tasks
 }
@@ -210,6 +220,29 @@ function replaceSourceTaskLine(content: string, lineNumber: number, line: string
   if (lineNumber < 1 || lineNumber > lines.length) return content
   lines[lineNumber - 1] = line
   if (nextLine) lines.push(nextLine)
+  return lines.join(newline)
+}
+
+function insertSourceTaskLine(
+  content: string,
+  referenceLineNumber: number,
+  line: string,
+  before: boolean,
+): string {
+  const newline = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n'
+  const lines = content.split(/\r\n|\n|\r/)
+  const index = before
+    ? Math.max(0, Math.min(referenceLineNumber - 1, lines.length))
+    : Math.max(0, Math.min(referenceLineNumber, lines.length))
+  lines.splice(index, 0, line)
+  return lines.join(newline)
+}
+
+function deleteSourceTaskLine(content: string, lineNumber: number): string {
+  const newline = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n'
+  const lines = content.split(/\r\n|\n|\r/)
+  if (lineNumber < 1 || lineNumber > lines.length) return content
+  lines.splice(lineNumber - 1, 1)
   return lines.join(newline)
 }
 
@@ -355,6 +388,9 @@ function EditorApp() {
   const editorHost = useRef<HTMLDivElement | null>(null)
   const editorView = useRef<EditorView | null>(null)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
+  const quickSearchInputRef = useRef<HTMLInputElement | null>(null)
+  const shortcutHelpRef = useRef<HTMLDivElement | null>(null)
+  const sessionMenuRef = useRef<HTMLDivElement | null>(null)
   const userRef = useRef(user)
   const fileNameRef = useRef(fileNameFromHash())
   const filterActiveRef = useRef(false)
@@ -367,13 +403,16 @@ function EditorApp() {
   const sourceGutterCompartment = useRef(new Compartment())
   const readOnlyCompartment = useRef(new Compartment())
   const refHighlightCompartment = useRef(new Compartment())
-  const viewTasksRef = useRef<SourcedTaskLine[]>([])
-  const visibleViewTasksRef = useRef<SourcedTaskLine[]>([])
+  const viewTasksRef = useRef<ViewTask[]>([])
+  const visibleViewTasksRef = useRef<ViewTask[]>([])
   const viewFilesRef = useRef(new Map<string, EditaskFile>())
   const viewBaseFilesRef = useRef(new Map<string, EditaskFile>())
+  const nextViewTaskIdRef = useRef(0)
+  const viewClipboardRef = useRef<ViewClipboardTask[]>([])
   const fileIndexRequestedForUserRef = useRef<string | null>(null)
   const [viewSpec] = useState(viewSpecFromHash)
   const viewOnly = viewSpec !== undefined
+  const viewOnlyRef = useRef(viewOnly)
   const [fileName, setFileName] = useState(fileNameFromHash)
   const [filterQuery, setFilterQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
@@ -396,6 +435,8 @@ function EditorApp() {
   const [quickSearchQuery, setQuickSearchQuery] = useState('')
   const [quickSearchFocused, setQuickSearchFocused] = useState(false)
   const [quickSearchIndex, setQuickSearchIndex] = useState(0)
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false)
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false)
   const [fileContextMenu, setFileContextMenu] = useState<FileContextMenu | null>(null)
   const [fileSort, setFileSort] = useState<FileSort>(() =>
     window.localStorage.getItem('editask-file-sort') === 'name' ? 'name' : 'updated',
@@ -404,6 +445,10 @@ function EditorApp() {
   useEffect(() => {
     userRef.current = user
   }, [user])
+
+  useEffect(() => {
+    viewOnlyRef.current = viewOnly
+  }, [viewOnly])
 
   useEffect(() => {
     if (!viewOnly) fileNameRef.current = fileName
@@ -430,6 +475,28 @@ function EditorApp() {
     saveStateRef.current = saveState
   }, [saveState])
 
+  useEffect(() => {
+    if (!shortcutHelpOpen) return undefined
+    const closeShortcutHelp = (event: MouseEvent) => {
+      if (event.target instanceof Node && !shortcutHelpRef.current?.contains(event.target)) {
+        setShortcutHelpOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', closeShortcutHelp)
+    return () => window.removeEventListener('mousedown', closeShortcutHelp)
+  }, [shortcutHelpOpen])
+
+  useEffect(() => {
+    if (!sessionMenuOpen) return undefined
+    const closeSessionMenu = (event: MouseEvent) => {
+      if (event.target instanceof Node && !sessionMenuRef.current?.contains(event.target)) {
+        setSessionMenuOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', closeSessionMenu)
+    return () => window.removeEventListener('mousedown', closeSessionMenu)
+  }, [sessionMenuOpen])
+
   const statusLabel = useMemo(() => {
     if (viewOnly) {
       if (saveState === 'dirty') return 'Unsaved'
@@ -445,6 +512,10 @@ function EditorApp() {
     if (saveState === 'conflict') return 'Conflict'
     return 'Idle'
   }, [saveState, viewOnly])
+
+  const todayTaskTotal = todayTaskSummary.remaining + todayTaskSummary.completed
+  const todayCompletionPercent =
+    todayTaskTotal > 0 ? Math.round((todayTaskSummary.completed / todayTaskTotal) * 100) : 0
 
   const currentEditorFullText = useCallback((): string => {
     const view = editorView.current
@@ -516,13 +587,28 @@ function EditorApp() {
     window.open(viewUrl(`${path}/*`), '_blank', 'noopener,noreferrer')
   }, [])
 
-  const toggleFileDrawer = useCallback(() => {
-    setFileDrawerOpen((open) => {
-      const nextOpen = !open
-      if (nextOpen && fileList === null) void loadFileList()
-      return nextOpen
-    })
+  const openFileDrawer = useCallback((focusQuickSearch = false) => {
+    setFileDrawerOpen(true)
+    if (fileList === null) void loadFileList()
+    if (focusQuickSearch) {
+      window.setTimeout(() => {
+        quickSearchInputRef.current?.focus({ preventScroll: true })
+        quickSearchInputRef.current?.select()
+      }, 0)
+    }
   }, [fileList, loadFileList])
+
+  const closeFileDrawer = useCallback((restoreEditorFocus = false) => {
+    setFileDrawerOpen(false)
+    if (restoreEditorFocus) {
+      window.setTimeout(() => editorView.current?.focus(), 0)
+    }
+  }, [])
+
+  const toggleFileDrawer = useCallback(() => {
+    if (fileDrawerOpen) closeFileDrawer()
+    else openFileDrawer()
+  }, [closeFileDrawer, fileDrawerOpen, openFileDrawer])
 
   const openQuickSearchTarget = useCallback(
     (value: string) => {
@@ -641,14 +727,34 @@ function EditorApp() {
     }
   }, [])
 
-  const renderVirtualTasks = useCallback((tasks: SourcedTaskLine[], cursorTarget?: ViewCursorTarget) => {
+  const createViewTasks = useCallback((tasks: SourcedTaskLine[]): ViewTask[] => {
+    return tasks.map((task) => ({
+      ...task,
+      id: `view-task-${nextViewTaskIdRef.current++}`,
+    }))
+  }, [])
+
+  const renderVirtualTasks = useCallback((tasks: ViewTask[], options: RenderVirtualTasksOptions = {}) => {
+    const { cursorTarget, refreshFilter = true, includeTaskIds = [] } = options
     viewTasksRef.current = tasks
-    const visible = visibleViewTasks(tasks, filterActiveRef.current ? filterQueryRef.current : '')
+    const visibleIds = new Set([
+      ...visibleViewTasksRef.current.map((task) => task.id),
+      ...includeTaskIds,
+    ])
+    const visible = refreshFilter
+      ? visibleViewTasks(tasks, filterActiveRef.current ? filterQueryRef.current : '')
+      : filterActiveRef.current
+        ? tasks.filter((task) => visibleIds.has(task.id))
+        : tasks
     visibleViewTasksRef.current = visible
     const content = visible.map((task) => task.line).join('\n')
     const targetIndex = cursorTarget
       ? visible.findIndex(
-          (task) => task.source === cursorTarget.source && task.sourceLineNumber === cursorTarget.sourceLineNumber,
+          (task) =>
+            (cursorTarget.id !== undefined && task.id === cursorTarget.id) ||
+            (cursorTarget.id === undefined &&
+              task.source === cursorTarget.source &&
+              task.sourceLineNumber === cursorTarget.sourceLineNumber),
         )
       : -1
     const selection =
@@ -661,6 +767,7 @@ function EditorApp() {
         : undefined
     editorView.current?.dispatch({
       changes: { from: 0, to: editorView.current.state.doc.length, insert: content },
+      annotations: virtualDocumentChange.of(true),
       ...(selection ? { selection, scrollIntoView: true } : {}),
     })
     setViewSources(sourceMapForTasks(visible))
@@ -678,7 +785,7 @@ function EditorApp() {
 
     try {
       const files = await loadViewFiles(db, currentUser.uid, selectors)
-      const tasks = aggregateTaskLines(files)
+      const tasks = createViewTasks(aggregateTaskLines(files))
       parkedTextRef.current = ''
       filterActiveRef.current = false
       filterOpenRef.current = false
@@ -694,11 +801,25 @@ function EditorApp() {
     } catch {
       setSaveState('error')
     }
-  }, [renderVirtualTasks, viewSpec])
+  }, [createViewTasks, renderVirtualTasks, viewSpec])
 
   const saveVirtualView = useCallback(async () => {
     const currentUser = userRef.current
     if (!db || !currentUser) return
+
+    const view = editorView.current
+    const selectionLine = view?.state.doc.lineAt(view.state.selection.main.head)
+    const selectedTask = selectionLine
+      ? visibleViewTasksRef.current[selectionLine.number - 1]
+      : undefined
+    const cursorTarget =
+      selectedTask && selectionLine
+        ? {
+            source: selectedTask.source,
+            sourceLineNumber: selectedTask.sourceLineNumber,
+            column: view!.state.selection.main.head - selectionLine.from,
+          }
+        : undefined
 
     const changedFiles = [...viewFilesRef.current.values()].filter(
       (file) => viewBaseFilesRef.current.get(file.name)?.content !== file.content,
@@ -719,13 +840,13 @@ function EditorApp() {
       // Ctrl+Q only records start/end times.  Apply the usual task ordering
       // once for the batch when it is saved, rather than moving a row after
       // every individual completion.
-      renderVirtualTasks(aggregateTaskLines([...viewFilesRef.current.values()]))
+      renderVirtualTasks(createViewTasks(aggregateTaskLines([...viewFilesRef.current.values()])), { cursorTarget })
       setTodayTaskSummary(summarizeViewFiles(viewFilesRef.current.values()))
       setSaveState('saved')
     } catch {
       setSaveState('error')
     }
-  }, [renderVirtualTasks])
+  }, [createViewTasks, renderVirtualTasks])
 
   const saveCurrentFile = useCallback(async () => {
     const currentUser = userRef.current
@@ -957,16 +1078,14 @@ function EditorApp() {
       if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.key.toLowerCase() !== 'b') return
       if (event.defaultPrevented) return
 
-      const target = event.target instanceof Element ? event.target : undefined
-      if (target?.closest('input, textarea, select')) return
-
       event.preventDefault()
-      toggleFileDrawer()
+      if (fileDrawerOpen) closeFileDrawer(true)
+      else openFileDrawer(true)
     }
 
     window.addEventListener('keydown', handleGlobalSidebarShortcut)
     return () => window.removeEventListener('keydown', handleGlobalSidebarShortcut)
-  }, [toggleFileDrawer])
+  }, [closeFileDrawer, fileDrawerOpen, openFileDrawer])
 
   useEffect(() => {
     if (!fileContextMenu) return undefined
@@ -982,12 +1101,211 @@ function EditorApp() {
     return openSearchPanel(view)
   }, [])
 
+  const selectedViewTasks = useCallback((view: EditorView): ViewTask[] => {
+    const lineNumbers = new Set<number>()
+    for (const range of view.state.selection.ranges) {
+      if (range.empty) {
+        lineNumbers.add(view.state.doc.lineAt(range.head).number)
+        continue
+      }
+      const from = Math.min(range.from, range.to)
+      const to = Math.max(range.from, range.to)
+      const first = view.state.doc.lineAt(from).number
+      const last = view.state.doc.lineAt(Math.max(from, to - 1)).number
+      for (let lineNumber = first; lineNumber <= last; lineNumber += 1) lineNumbers.add(lineNumber)
+    }
+    return [...lineNumbers]
+      .sort((a, b) => a - b)
+      .map((lineNumber) => visibleViewTasksRef.current[lineNumber - 1])
+      .filter((task): task is ViewTask => Boolean(task))
+  }, [])
+
+  const copyViewTasks = useCallback((view: EditorView) => {
+    const tasks = selectedViewTasks(view)
+    if (tasks.length === 0) return true
+    viewClipboardRef.current = tasks.map(({ line, source }) => ({ line, source }))
+    void navigator.clipboard?.writeText(tasks.map((task) => task.line).join('\n')).catch(() => undefined)
+    return true
+  }, [selectedViewTasks])
+
+  const deleteViewTasks = useCallback((view: EditorView) => {
+    const selectedTasks = selectedViewTasks(view)
+    if (selectedTasks.length === 0) return true
+
+    const selectedIds = new Set(selectedTasks.map((task) => task.id))
+    const deletedLineNumbersBySource = new Map<string, number[]>()
+    const files = new Map(viewFilesRef.current)
+    for (const task of [...selectedTasks].sort(
+      (a, b) => a.source.localeCompare(b.source, 'ja') || b.sourceLineNumber - a.sourceLineNumber,
+    )) {
+      const source = files.get(task.source)
+      if (!source) continue
+      files.set(task.source, {
+        ...source,
+        content: deleteSourceTaskLine(source.content, task.sourceLineNumber),
+      })
+      const deleted = deletedLineNumbersBySource.get(task.source) ?? []
+      deleted.push(task.sourceLineNumber)
+      deletedLineNumbersBySource.set(task.source, deleted)
+    }
+
+    const tasks = viewTasksRef.current
+      .filter((task) => !selectedIds.has(task.id))
+      .map((task) => ({
+        ...task,
+        sourceLineNumber:
+          task.sourceLineNumber -
+          (deletedLineNumbersBySource.get(task.source) ?? []).filter(
+            (lineNumber) => lineNumber < task.sourceLineNumber,
+          ).length,
+      }))
+    const remainingVisible = visibleViewTasksRef.current.filter((task) => !selectedIds.has(task.id))
+    const mainLineNumber = view.state.doc.lineAt(view.state.selection.main.head).number
+    const nextTask = remainingVisible[Math.min(mainLineNumber - 1, remainingVisible.length - 1)]
+    viewFilesRef.current = files
+    renderVirtualTasks(tasks, {
+      refreshFilter: false,
+      cursorTarget: nextTask
+        ? {
+            source: nextTask.source,
+            sourceLineNumber: nextTask.sourceLineNumber,
+            column: 0,
+            id: nextTask.id,
+          }
+        : undefined,
+    })
+    setTodayTaskSummary(summarizeViewFiles(files.values()))
+    setSaveState('dirty')
+    return true
+  }, [renderVirtualTasks, selectedViewTasks])
+
+  const pasteViewTasks = useCallback((view: EditorView) => {
+    const copiedTasks = viewClipboardRef.current
+    if (copiedTasks.length === 0) return true
+
+    const files = new Map(viewFilesRef.current)
+    const pastedTasks: ViewTask[] = []
+    for (const copied of copiedTasks) {
+      const source = files.get(copied.source)
+      if (!source) continue
+      const sourceLineNumber = source.content.split(/\r\n|\n|\r/).length + 1
+      files.set(copied.source, {
+        ...source,
+        content: insertSourceTaskLine(source.content, Number.MAX_SAFE_INTEGER, copied.line, false),
+      })
+      pastedTasks.push({
+        id: `view-task-${nextViewTaskIdRef.current++}`,
+        line: copied.line,
+        source: copied.source,
+        sourceLineNumber,
+      })
+    }
+    if (pastedTasks.length === 0) return true
+
+    const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
+    const currentTask = visibleViewTasksRef.current[currentLine.number - 1]
+    const tasks = [...viewTasksRef.current]
+    const currentFullIndex = currentTask ? tasks.findIndex((task) => task.id === currentTask.id) : tasks.length - 1
+    tasks.splice(currentFullIndex + 1, 0, ...pastedTasks)
+    viewFilesRef.current = files
+    const lastPastedTask = pastedTasks.at(-1)!
+    renderVirtualTasks(tasks, {
+      refreshFilter: false,
+      includeTaskIds: pastedTasks.map((task) => task.id),
+      cursorTarget: {
+        source: lastPastedTask.source,
+        sourceLineNumber: lastPastedTask.sourceLineNumber,
+        column: lastPastedTask.line.length,
+        id: lastPastedTask.id,
+      },
+    })
+    setTodayTaskSummary(summarizeViewFiles(files.values()))
+    setSaveState('dirty')
+    return true
+  }, [renderVirtualTasks])
+
+  const insertViewTask = useCallback((view: EditorView) => {
+    if (view.state.selection.ranges.some((range) => !range.empty)) return true
+
+    const cursor = view.state.selection.main.head
+    const currentLine = view.state.doc.lineAt(cursor)
+    const currentIndex = currentLine.number - 1
+    const currentTask = visibleViewTasksRef.current[currentIndex]
+    if (!currentTask) return true
+    const insertBeforeCurrent = cursor === currentLine.from
+    // A new row normally belongs to the row directly above it. At the very
+    // top there is no such row, so use the row immediately below instead.
+    const referenceIndex = insertBeforeCurrent && currentIndex > 0 ? currentIndex - 1 : currentIndex
+    const referenceTask = visibleViewTasksRef.current[referenceIndex]
+    if (!referenceTask) return true
+
+    const parsed = parseTaskLine(referenceTask.line)
+    if (parsed.raw !== undefined || !parsed.date) return true
+    const line = `${formatTaskLine({
+      date: parsed.date,
+      dow: parsed.dow,
+      desc: '',
+      attrs: {},
+    })} `
+    const source = viewFilesRef.current.get(referenceTask.source)
+    if (!source) return true
+
+    const insertBeforeSource = insertBeforeCurrent && currentIndex === 0
+    const newSourceLineNumber = insertBeforeSource
+      ? referenceTask.sourceLineNumber
+      : referenceTask.sourceLineNumber + 1
+    const newTask: ViewTask = {
+      id: `view-task-${nextViewTaskIdRef.current++}`,
+      line,
+      source: referenceTask.source,
+      sourceLineNumber: newSourceLineNumber,
+    }
+    const files = new Map(viewFilesRef.current)
+    files.set(referenceTask.source, {
+      ...source,
+      content: insertSourceTaskLine(
+        source.content,
+        referenceTask.sourceLineNumber,
+        line,
+        insertBeforeSource,
+      ),
+    })
+    viewFilesRef.current = files
+
+    const tasks = viewTasksRef.current.map((task) => {
+      if (task.source !== referenceTask.source) return task
+      const shifted = insertBeforeSource
+        ? task.sourceLineNumber >= referenceTask.sourceLineNumber
+        : task.sourceLineNumber > referenceTask.sourceLineNumber
+      return shifted ? { ...task, sourceLineNumber: task.sourceLineNumber + 1 } : task
+    })
+    const currentFullIndex = tasks.findIndex((task) => task.id === currentTask.id)
+    if (currentFullIndex < 0) return true
+    const insertAt = insertBeforeCurrent ? currentFullIndex : currentFullIndex + 1
+    tasks.splice(insertAt, 0, newTask)
+    renderVirtualTasks(tasks, {
+      refreshFilter: false,
+      includeTaskIds: [newTask.id],
+      cursorTarget: {
+        source: newTask.source,
+        sourceLineNumber: newTask.sourceLineNumber,
+        column: newTask.line.length,
+        id: newTask.id,
+      },
+    })
+    setTodayTaskSummary(summarizeViewFiles(files.values()))
+    setSaveState('dirty')
+    return true
+  }, [renderVirtualTasks])
+
   const toggleViewTaskStartEnd = useCallback((view: EditorView) => {
     const lineNumbers = new Set<number>()
     if (view.state.selection.ranges.some((range) => !range.empty)) {
       view.state.selection.ranges.forEach((range) => {
-        const first = view.state.doc.lineAt(range.from).number
-        const last = view.state.doc.lineAt(range.to).number
+        const from = Math.min(range.from, range.to)
+        const to = Math.max(range.from, range.to)
+        const first = view.state.doc.lineAt(from).number
+        const last = view.state.doc.lineAt(Math.max(from, to - 1)).number
         for (let lineNumber = first; lineNumber <= last; lineNumber += 1) lineNumbers.add(lineNumber)
       })
     } else {
@@ -1003,16 +1321,15 @@ function EditorApp() {
     const files = new Map(viewFilesRef.current)
     const selectedTasks = [...lineNumbers]
       .map((lineNumber) => visibleViewTasksRef.current[lineNumber - 1])
-      .filter((task): task is SourcedTaskLine => Boolean(task))
+      .filter((task): task is ViewTask => Boolean(task))
       .sort(
         (a, b) =>
           a.source.localeCompare(b.source, 'ja') || a.sourceLineNumber - b.sourceLineNumber,
       )
     const updatedLines = new Map<string, string>()
-    const insertedTasks: SourcedTaskLine[] = []
+    const insertedTasks: ViewTask[] = []
     const insertedAfterBySource = new Map<string, number[]>()
-    const sourceTaskKey = (task: Pick<SourcedTaskLine, 'source' | 'sourceLineNumber'>) =>
-      `${task.source}\u0000${task.sourceLineNumber}`
+    const sourceTaskKey = (task: Pick<ViewTask, 'id'>) => task.id
 
     for (const task of selectedTasks) {
       if (!task) continue
@@ -1034,6 +1351,7 @@ function EditorApp() {
           line: result.nextLine,
           source: task.source,
           sourceLineNumber: shiftedLineNumber + 1,
+          id: `view-task-${nextViewTaskIdRef.current++}`,
         })
       }
       changed = true
@@ -1041,7 +1359,7 @@ function EditorApp() {
 
     if (!changed) return true
     viewFilesRef.current = files
-    const shiftedLineNumber = (task: SourcedTaskLine) =>
+    const shiftedLineNumber = (task: ViewTask) =>
       task.sourceLineNumber +
       (insertedAfterBySource.get(task.source) ?? []).filter((lineNumber) => lineNumber < task.sourceLineNumber)
         .length
@@ -1052,13 +1370,16 @@ function EditorApp() {
     }))
     // Do not sort while recording a start/end time: this mirrors ordinary
     // editing, where Ctrl+Q changes only the line text until Ctrl+S.
-    renderVirtualTasks([...tasks, ...insertedTasks], cursorTarget && {
-      ...cursorTarget,
-      sourceLineNumber:
-        cursorTarget.sourceLineNumber +
-        (insertedAfterBySource.get(cursorTarget.source) ?? []).filter(
-          (lineNumber) => lineNumber < cursorTarget.sourceLineNumber,
-        ).length,
+    renderVirtualTasks([...tasks, ...insertedTasks], {
+      refreshFilter: false,
+      cursorTarget: cursorTarget && {
+        ...cursorTarget,
+        sourceLineNumber:
+          cursorTarget.sourceLineNumber +
+          (insertedAfterBySource.get(cursorTarget.source) ?? []).filter(
+            (lineNumber) => lineNumber < cursorTarget.sourceLineNumber,
+          ).length,
+      },
     })
     setTodayTaskSummary(summarizeViewFiles(files.values()))
     setSaveState('dirty')
@@ -1198,16 +1519,43 @@ function EditorApp() {
     return true
   }, [viewOnly])
 
-  const openRef = useCallback(async () => {
-    const view = editorView.current
-    if (!view) return
+  const syncVirtualTaskEdits = useCallback((update: ViewUpdate) => {
+    const files = new Map(viewFilesRef.current)
+    const updatedLines = new Map<string, string>()
+    const taskKey = (task: Pick<ViewTask, 'id'>) => task.id
 
-    const line = view.state.doc.lineAt(view.state.selection.main.head)
-    const ref = getRefValueFromLine(line.text)
-    if (!ref) {
-      return
-    }
+    update.changes.iterChanges((fromA, _toA, fromB) => {
+      const task = visibleViewTasksRef.current[update.startState.doc.lineAt(fromA).number - 1]
+      if (!task) return
+      const source = files.get(task.source)
+      if (!source) return
 
+      const line = update.state.doc.lineAt(fromB).text
+      files.set(task.source, {
+        ...source,
+        content: replaceSourceTaskLine(source.content, task.sourceLineNumber, line),
+      })
+      updatedLines.set(taskKey(task), line)
+    })
+
+    if (updatedLines.size === 0) return
+    viewFilesRef.current = files
+    const tasks = viewTasksRef.current.map((task) => ({
+      ...task,
+      line: updatedLines.get(taskKey(task)) ?? task.line,
+    }))
+    viewTasksRef.current = tasks
+    // Keep the current Filter result as a task-ID snapshot while editing.
+    // Re-evaluating it here could remove the edited row from the lookup while
+    // it is still rendered, causing subsequent input to target another file.
+    const displayedTaskIds = new Set(visibleViewTasksRef.current.map((task) => task.id))
+    visibleViewTasksRef.current = tasks.filter((task) => displayedTaskIds.has(task.id))
+    setCurrentFileRefs(collectFileRefs(tasks.map((task) => task.line).join('\n')))
+    setTodayTaskSummary(summarizeViewFiles(files.values()))
+    setSaveState('dirty')
+  }, [])
+
+  const openReference = useCallback(async (ref: string) => {
     if (isUrlRef(ref)) {
       window.open(ref, '_blank', 'noopener,noreferrer')
       return
@@ -1231,6 +1579,15 @@ function EditorApp() {
     const url = `${window.location.origin}${window.location.pathname}#/files/${encodeURIComponent(nextName)}`
     window.open(url, '_blank', 'noopener,noreferrer')
   }, [])
+
+  const openRef = useCallback(async () => {
+    const view = editorView.current
+    if (!view) return
+
+    const line = view.state.doc.lineAt(view.state.selection.main.head)
+    const ref = getRefValueFromLine(line.text)
+    if (ref) await openReference(ref)
+  }, [openReference])
 
   const exportCurrentFile = useCallback(() => {
     downloadText(fileNameRef.current, editorView.current?.state.doc.toString() ?? '')
@@ -1368,9 +1725,30 @@ function EditorApp() {
         editaskSetup,
         sourceGutterCompartment.current.of([]),
         readOnlyCompartment.current.of([
-          EditorState.readOnly.of(viewOnly),
+          EditorState.readOnly.of(false),
           EditorView.editable.of(true),
         ]),
+        EditorState.transactionFilter.of((transaction) => {
+          if (
+            !viewOnlyRef.current ||
+            !transaction.docChanged ||
+            transaction.annotation(virtualDocumentChange)
+          ) {
+            return transaction
+          }
+
+          let editsExistingLineOnly = true
+          transaction.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+            if (
+              transaction.startState.doc.lineAt(fromA).number !==
+                transaction.startState.doc.lineAt(toA).number ||
+              /[\r\n]/.test(inserted.toString())
+            ) {
+              editsExistingLineOnly = false
+            }
+          })
+          return editsExistingLineOnly ? transaction : []
+        }),
         refHighlightCompartment.current.of(editaskHighlightExtensions()),
         Prec.highest(
           keymap.of([
@@ -1392,6 +1770,30 @@ function EditorApp() {
               preventDefault: true,
             },
             {
+              key: 'Mod-c',
+              run: (view) => (viewOnly ? copyViewTasks(view) : false),
+              preventDefault: true,
+            },
+            {
+              key: 'Mod-x',
+              run: (view) => {
+                if (!viewOnly) return false
+                copyViewTasks(view)
+                return deleteViewTasks(view)
+              },
+              preventDefault: true,
+            },
+            {
+              key: 'Mod-v',
+              run: (view) => (viewOnly ? pasteViewTasks(view) : false),
+              preventDefault: true,
+            },
+            {
+              key: 'Enter',
+              run: (view) => (viewOnly ? insertViewTask(view) : false),
+              preventDefault: true,
+            },
+            {
               key: 'Mod-q',
               run: toggleCurrentLineStartEnd,
               preventDefault: true,
@@ -1410,6 +1812,16 @@ function EditorApp() {
         ),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
+            const isDirectVirtualEdit =
+              viewOnlyRef.current &&
+              update.transactions.some(
+                (transaction) =>
+                  transaction.docChanged && !transaction.annotation(virtualDocumentChange),
+              )
+            if (isDirectVirtualEdit) {
+              syncVirtualTaskEdits(update)
+              return
+            }
             const currentText = filterActiveRef.current
               ? joinFilterParts(parkedTextRef.current, update.state.doc.toString())
               : update.state.doc.toString()
@@ -1417,7 +1829,7 @@ function EditorApp() {
             if (filterActiveRef.current) {
               setFilterVisibleCount(update.state.doc.length > 0 ? update.state.doc.lines : 0)
             }
-            if (!viewOnly) {
+            if (!viewOnlyRef.current) {
               setSaveState((state) => (state === 'saving' || state === 'conflict' ? state : 'dirty'))
             }
           }
@@ -1432,11 +1844,23 @@ function EditorApp() {
             const url = findHttpUrls(line.text).find(
               (candidate) => position >= line.from + candidate.from && position < line.from + candidate.to,
             )
-            if (!url) return false
+            if (url) {
+              event.preventDefault()
+              window.open(url.url, '_blank', 'noopener,noreferrer')
+              return true
+            }
 
-            event.preventDefault()
-            window.open(url.url, '_blank', 'noopener,noreferrer')
-            return true
+            const lineOffset = position - line.from
+            for (const match of line.text.matchAll(/\b(?:ref|r):(?<value>\S+)/g)) {
+              const value = match.groups?.value
+              const from = match.index ?? 0
+              if (!value || lineOffset < from || lineOffset >= from + match[0].length) continue
+
+              event.preventDefault()
+              void openReference(value)
+              return true
+            }
+            return false
           },
           keydown(event) {
             if (event.ctrlKey && event.key.toLowerCase() === 's') {
@@ -1467,10 +1891,16 @@ function EditorApp() {
     }
   }, [
     closeFilter,
+    copyViewTasks,
+    deleteViewTasks,
+    pasteViewTasks,
     openConflictResolver,
     openRef,
+    openReference,
     saveCurrentFile,
     shiftSelectedTaskDates,
+    syncVirtualTaskEdits,
+    insertViewTask,
     toggleCurrentLineStartEnd,
     toggleSearchPanel,
     viewOnly,
@@ -1483,7 +1913,7 @@ function EditorApp() {
       effects: [
         sourceGutterCompartment.current.reconfigure(viewOnly ? sourceGutter(viewSources, openFileInNewTab) : []),
         readOnlyCompartment.current.reconfigure([
-          EditorState.readOnly.of(viewOnly),
+          EditorState.readOnly.of(false),
           EditorView.editable.of(true),
         ]),
       ],
@@ -1498,7 +1928,7 @@ function EditorApp() {
 
   return (
     <main className={`app-shell${fileDrawerOpen ? ' file-drawer-open' : ''}`}>
-      {fileDrawerOpen && <div className="file-drawer-backdrop" onClick={() => setFileDrawerOpen(false)} />}
+      {fileDrawerOpen && <div className="file-drawer-backdrop" onClick={() => closeFileDrawer()} />}
       <aside id="file-drawer" className="file-drawer" aria-label="Files">
         <form
           className="file-quick-search"
@@ -1509,6 +1939,7 @@ function EditorApp() {
           }}
         >
           <input
+            ref={quickSearchInputRef}
             value={quickSearchQuery}
             onChange={(event) => {
               setQuickSearchQuery(event.target.value)
@@ -1541,7 +1972,7 @@ function EditorApp() {
           <button
             type="button"
             className="file-drawer-icon-button"
-            onClick={() => setFileDrawerOpen(false)}
+            onClick={() => closeFileDrawer(true)}
             aria-label="閉じる"
             title="閉じる"
           >
@@ -1762,12 +2193,40 @@ function EditorApp() {
           <button type="button" onClick={doneCurrentLine}>
             Done
           </button>
-          <button type="button" onClick={exportCurrentFile}>
-            Export
-          </button>
-          <button type="button" onClick={() => void signOutUser()}>
-            Logout
-          </button>
+          <div className="session-overflow" ref={sessionMenuRef}>
+            <button
+              type="button"
+              className="session-overflow-button"
+              aria-label="その他の操作"
+              aria-expanded={sessionMenuOpen}
+              aria-controls="session-overflow-menu"
+              onClick={() => setSessionMenuOpen((open) => !open)}
+            >
+              …
+            </button>
+            {sessionMenuOpen && (
+              <div id="session-overflow-menu" className="session-overflow-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setSessionMenuOpen(false)
+                    exportCurrentFile()
+                  }}
+                >
+                  Export
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="session-overflow-logout"
+                  onClick={() => void signOutUser()}
+                >
+                  Logout
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1851,11 +2310,52 @@ function EditorApp() {
       </section>
 
       <footer className="statusbar">
-        <span>
-          {'\u4eca\u65e5: '}{todayTaskSummary.remaining}{' \u5b8c\u4e86: '}{todayTaskSummary.completed}{' \u4f5c\u696d\u4e88\u6e2c: '}
-          {formatWorkForecast(todayTaskSummary.estimatedMinutes)}
-        </span>
-        <span>Ctrl+B Sidebar / Ctrl+S Save / Ctrl+F Find / Ctrl+Shift+F Filter / Ctrl+Shift+Up/Down Date / Ctrl+R ref</span>
+        <div className="today-progress">
+          {todayTaskTotal > 0 ? (
+            <>
+              <span>完了</span>
+              <span
+                className="today-progress-bar"
+                role="progressbar"
+                aria-label={`今日のタスク: 完了 ${todayTaskSummary.completed} 件、未完了 ${todayTaskSummary.remaining} 件`}
+                aria-valuemin={0}
+                aria-valuemax={todayTaskTotal}
+                aria-valuenow={todayTaskSummary.completed}
+                title={`完了 ${todayTaskSummary.completed} 件 / 未完了 ${todayTaskSummary.remaining} 件`}
+              >
+                <span className="today-progress-completed" style={{ width: `${todayCompletionPercent}%` }} />
+              </span>
+              <span>未完了 ({todayCompletionPercent}%)</span>
+            </>
+          ) : (
+            <span>今日のタスクなし</span>
+          )}
+          <span className="work-forecast">作業予測: {formatWorkForecast(todayTaskSummary.estimatedMinutes)}</span>
+        </div>
+        <div className="shortcut-help" ref={shortcutHelpRef}>
+          <button
+            type="button"
+            className="shortcut-help-button"
+            aria-label="ショートカット一覧"
+            aria-expanded={shortcutHelpOpen}
+            aria-controls="shortcut-help-popover"
+            onClick={() => setShortcutHelpOpen((open) => !open)}
+          >
+            ?
+          </button>
+          {shortcutHelpOpen && (
+            <section id="shortcut-help-popover" className="shortcut-help-popover" aria-label="ショートカット一覧">
+              <dl>
+                <div><dt>Ctrl+B</dt><dd>サイドバー</dd></div>
+                <div><dt>Ctrl+Q</dt><dd>開始・完了</dd></div>
+                <div><dt>Ctrl+Shift+F</dt><dd>Filter</dd></div>
+                <div><dt>Ctrl+Shift+↑/↓</dt><dd>日付を移動</dd></div>
+                <div><dt>Ctrl+R</dt><dd>ref を開く</dd></div>
+                <div><dt>Ctrl+クリック</dt><dd>URL / ref を開く</dd></div>
+              </dl>
+            </section>
+          )}
+        </div>
       </footer>
     </main>
   )
