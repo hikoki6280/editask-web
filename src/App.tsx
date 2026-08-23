@@ -2030,6 +2030,18 @@ function EditorApp() {
               copyViewTasks(view)
               return deleteViewTasks(view)
             }
+            // A selection in an Execution view can cross source files, so a
+            // native deletion would be rejected by the virtual-document
+            // transaction guard. Treat Backspace/Delete as a cut without
+            // putting anything on the clipboard instead.
+            if (
+              viewOnlyRef.current &&
+              hasTextSelection &&
+              (event.key === 'Backspace' || event.key === 'Delete')
+            ) {
+              event.preventDefault()
+              return replaceViewTextRange(view, '')
+            }
             if (event.ctrlKey && event.key.toLowerCase() === 's') {
               event.preventDefault()
               if (saveStateRef.current === 'conflict') openConflictResolver()
