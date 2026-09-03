@@ -13,6 +13,7 @@ export type TaskAttrs = {
   holdDow?: Weekday
   ref?: string
   estimateMinutes?: number
+  overdue?: number
 }
 
 export type Task = {
@@ -45,7 +46,7 @@ export type SourcedTaskLine = {
 
 const LINE_RE =
   /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{2}\/\d{2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
-const TOKEN_RE = /\b(?<key>rep|days|hold|m|ref|r):(?<val>\S+)/g
+const TOKEN_RE = /\b(?<key>rep|days|hold|m|ref|r|overdue):(?<val>\S+)/g
 const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{2})\/(?<d>\d{2})(?<off>[+-]\d+)/g
 const SHORT_N_RE = /^\s*n(?<off>[+-]\d+)?\s+(?<desc>.+)$/
 const SHORT_MMDD_RE = /^\s*(?<m>\d{1,2})\/(?<d>\d{1,2})(?:\s+(?<desc>.*))?$/
@@ -184,6 +185,9 @@ function parseAttrs(text: string): TaskAttrs {
       }
     } else if (key === 'm') {
       attrs.estimateMinutes = parseEstimateMinutes(val)
+    } else if (key === 'overdue') {
+      const overdue = Number(val)
+      if (Number.isInteger(overdue) && overdue >= 1) attrs.overdue = overdue
     } else if (key === 'ref' || key === 'r') {
       attrs.ref = val
     }
@@ -327,6 +331,23 @@ function classifySection(date: DateOnly | undefined, today: DateOnly): number {
   return compared > 0 ? 1 : 2
 }
 
+function daysBetween(from: DateOnly, to: DateOnly): number {
+  return Math.max(0, Math.floor((toDate(to).getTime() - toDate(from).getTime()) / 86_400_000))
+}
+
+function withOverdue(task: Task, overdue: number | undefined): Task {
+  const desc = task.desc.replace(/\s*\boverdue:\S+/g, '').trim()
+  const nextDesc = overdue === undefined ? desc : `${desc}${desc ? ' ' : ''}overdue:${overdue}`
+  return { ...task, desc: nextDesc, attrs: { ...task.attrs, overdue } }
+}
+
+function overduePriority(task: Task): number {
+  if (task.raw !== undefined || task.end) return 2
+  if ((task.attrs.overdue ?? 0) >= 3) return 0
+  if ((task.attrs.overdue ?? 0) >= 1) return 1
+  return 2
+}
+
 function sortTasks(tasks: Task[], today = todayJst()): Task[] {
 
   const adjusted = tasks.map((task) => {
@@ -339,7 +360,13 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
 
   const promoted = adjusted.map((task) => {
     if (task.raw === undefined && task.date && compareDate(task.date, today) < 0 && !task.end) {
-      return { ...task, date: today, dow: deriveDow(today) }
+      return withOverdue(
+        { ...task, date: today, dow: deriveDow(today) },
+        (task.attrs.overdue ?? 0) + daysBetween(task.date, today),
+      )
+    }
+    if (task.raw === undefined && task.date && compareDate(task.date, today) > 0 && task.attrs.overdue) {
+      return withOverdue(task, undefined)
     }
     return task
   })
@@ -361,6 +388,11 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
       const innerA = sectionA === 0 && a.task.end ? 0 : sectionA === 0 ? 1 : 0
       const innerB = sectionB === 0 && b.task.end ? 0 : sectionB === 0 ? 1 : 0
       if (innerA !== innerB) return innerA - innerB
+
+      if (sectionA === 0 && !a.task.end && !b.task.end) {
+        const overdueCompare = overduePriority(a.task) - overduePriority(b.task)
+        if (overdueCompare !== 0) return overdueCompare
+      }
 
       const dateA = dateOrdinal(a.task.date)
       const dateB = dateOrdinal(b.task.date)
@@ -414,8 +446,9 @@ export function shiftTaskDateLine(
   if (compareDate(nextDate, today) < 0) nextDate = today
   if (compareDate(nextDate, task.date) === 0) return { line, changed: false }
 
+  const shifted = { ...task, date: nextDate, dow: deriveDow(nextDate), raw: undefined }
   return {
-    line: formatTaskLine({ ...task, date: nextDate, dow: deriveDow(nextDate), raw: undefined }),
+    line: formatTaskLine(compareDate(nextDate, today) > 0 && task.attrs.overdue ? withOverdue(shifted, undefined) : shifted),
     changed: true,
   }
 }
@@ -581,6 +614,10 @@ export function aggregateTaskLines(
       }
       const sectionCompare = section(a.task) - section(b.task)
       if (sectionCompare !== 0) return sectionCompare
+      if (!a.task.end && !b.task.end) {
+        const overdueCompare = overduePriority(a.task) - overduePriority(b.task)
+        if (overdueCompare !== 0) return overdueCompare
+      }
       const dateCompare = compareDate(a.task.date!, b.task.date!)
       if (dateCompare !== 0) return dateCompare
       const descCompare = a.task.desc.trim().localeCompare(b.task.desc.trim(), 'ja')

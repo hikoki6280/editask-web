@@ -16,6 +16,7 @@ import {
 } from './editaskText'
 
 const MON = '\u6708'
+const TUE = '\u706b'
 const THU = '\u6728'
 const FRI = '\u91d1'
 const SAT = '\u571f'
@@ -213,6 +214,33 @@ describe('formatWorkForecast', () => {
 })
 
 describe('normalizeDocumentText', () => {
+  it('promotes overdue todos, records their age, and prioritizes critical ones', () => {
+    const normalized = normalizeDocumentText(
+      [
+        `            2026/06/25 ${THU} yellow`,
+        `            2026/06/23 ${TUE} red`,
+        `            2026/06/26 ${FRI} normal`,
+      ].join('\n'),
+      { year: 2026, month: 6, day: 26 },
+    )
+
+    expect(normalized.split('\n')).toEqual([
+      `            2026/06/26 ${FRI} red overdue:3`,
+      `            2026/06/26 ${FRI} yellow overdue:1`,
+      `            2026/06/26 ${FRI} normal`,
+    ])
+  })
+
+  it('clears overdue when a task is explicitly rescheduled to the future', () => {
+    expect(
+      shiftTaskDateLine(`            2026/06/26 ${FRI} task overdue:3`, 1, {
+        year: 2026,
+        month: 6,
+        day: 26,
+      }).line,
+    ).not.toContain('overdue:')
+  })
+
   it('removes blank content lines and keeps at most one trailing newline', () => {
     expect(
       normalizeDocumentText(

@@ -6,6 +6,7 @@ import {
   isStartedTaskLine,
   isUrlRef,
   parseEstimateMinutes,
+  parseTaskLine,
   taskDisplaySection,
 } from '../domain/editaskText'
 import { findHttpUrls } from '../domain/httpUrls'
@@ -14,6 +15,8 @@ import { matchesViewSelector, parseViewRef } from '../domain/viewRef'
 
 const attrMark = Decoration.mark({ class: 'cm-editask-attr' })
 const invalidAttrMark = Decoration.mark({ class: 'cm-editask-invalid-attr' })
+const overdueAttrMark = Decoration.mark({ class: 'cm-editask-overdue-attr' })
+const criticalOverdueAttrMark = Decoration.mark({ class: 'cm-editask-overdue-critical-attr' })
 const refMark = Decoration.mark({ class: 'cm-editask-ref' })
 const refUrlMark = Decoration.mark({ class: 'cm-editask-ref-url' })
 const missingRefMark = Decoration.mark({ class: 'cm-editask-missing-ref' })
@@ -22,8 +25,10 @@ const memoLine = Decoration.line({ class: 'cm-editask-memo' })
 const completedLine = Decoration.line({ class: 'cm-editask-completed' })
 const startedLine = Decoration.line({ class: 'cm-editask-started' })
 const automaticSectionLine = Decoration.line({ class: 'cm-editask-auto-section' })
+const overdueLine = Decoration.line({ class: 'cm-editask-overdue' })
+const criticalOverdueLine = Decoration.line({ class: 'cm-editask-overdue-critical' })
 
-const tokenRe = /\b(?<key>rep|days|hold|m|ref|r):(?<val>\S+)/g
+const tokenRe = /\b(?<key>rep|days|hold|m|ref|r|overdue):(?<val>\S+)/g
 const dateLineRe =
   /^\s*(?:(?:\d{2}:\d{2}|-)(?:\s+(?:\d{2}:\d{2}|-))?\s+)?\d{4}\/\d{2}\/\d{2}(?:\s+(?<dow>[月火水木金土日]))?/
 
@@ -83,6 +88,12 @@ function addLineDecorations(
 
   if (kind === 'content' && isStartedTaskLine(lineText)) {
     builder.add(lineFrom, lineFrom, startedLine)
+  }
+
+  if (kind === 'content' && taskDisplaySection(lineText) === 'todayTodo') {
+    const overdue = parseTaskLine(lineText).attrs.overdue ?? 0
+    if (overdue >= 3) builder.add(lineFrom, lineFrom, criticalOverdueLine)
+    else if (overdue >= 1) builder.add(lineFrom, lineFrom, overdueLine)
   }
 
   if (kind === 'content' && isSeparatorLine(lineText)) {
@@ -194,6 +205,10 @@ function addInlineDecorations(
         decorations.push({ from, to, decoration: refUrlMark })
         refUrlRanges.push({ from: from + key.length + 1, to })
       } else addFileRefDecorations(decorations, from, key, val, fileNames)
+    } else if (key === 'overdue' && /^\d+$/.test(val) && Number(val) >= 3) {
+      decorations.push({ from, to, decoration: criticalOverdueAttrMark })
+    } else if (key === 'overdue' && /^\d+$/.test(val) && Number(val) >= 1) {
+      decorations.push({ from, to, decoration: overdueAttrMark })
     } else {
       decorations.push({ from, to, decoration: attrMark })
     }

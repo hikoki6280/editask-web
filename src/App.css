@@ -834,6 +834,24 @@
   color: #0f6b2f;
 }
 
+/* Inset shadows sit inside the line box, so warning markers never shift the
+   editor's established text and gutter columns. */
+.cm-line.cm-editask-overdue {
+  box-shadow: inset 3px 0 #d99a00;
+}
+
+.cm-line.cm-editask-overdue-critical {
+  box-shadow: inset 3px 0 #c62828;
+}
+
+.cm-editask-overdue-attr {
+  color: #d99a00;
+}
+
+.cm-editask-overdue-critical-attr {
+  color: #c62828;
+}
+
 .cm-editask-memo {
   color: inherit;
   background: transparent;

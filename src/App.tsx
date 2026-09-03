@@ -162,13 +162,23 @@ function fileNameFromHash(): string {
   return match ? decodeURIComponent(match[1]) : 'main'
 }
 
+function fileNameForHash(fileName: string): string {
+  // Keep directory separators readable in file URLs, while retaining normal
+  // percent-encoding for every character that would be ambiguous in a hash.
+  return encodeURIComponent(fileName).replaceAll('%2F', '/')
+}
+
+function fileUrl(fileName: string): string {
+  return `${window.location.origin}${window.location.pathname}#/files/${fileNameForHash(fileName)}`
+}
+
 function viewSpecFromHash(): string | undefined {
   const match = /^#\/views\/(.+)$/.exec(window.location.hash)
   return match ? decodeURIComponent(match[1]) : undefined
 }
 
 function updateHashFileName(fileName: string) {
-  window.history.replaceState(null, '', `#/files/${encodeURIComponent(fileName)}`)
+  window.history.replaceState(null, '', `#/files/${fileNameForHash(fileName)}`)
 }
 
 function downloadText(fileName: string, content: string) {
@@ -584,8 +594,7 @@ function EditorApp() {
   }, [loadFileList, user])
 
   const openFileInNewTab = useCallback((nextName: string) => {
-    const url = `${window.location.origin}${window.location.pathname}#/files/${encodeURIComponent(nextName)}`
-    window.open(url, '_blank', 'noopener,noreferrer')
+    window.open(fileUrl(nextName), '_blank', 'noopener,noreferrer')
   }, [])
 
   const openFolderViewInNewTab = useCallback((path: string) => {
@@ -709,6 +718,7 @@ function EditorApp() {
 
     try {
       const loaded = await loadFile(db, currentUser.uid, currentFileName)
+      const normalizedContent = normalizeDocumentText(loaded.content)
       parkedTextRef.current = ''
       pendingRemoteFileRef.current = null
       setPendingRemoteFile(null)
@@ -722,11 +732,11 @@ function EditorApp() {
       setFilterQuery('')
       setFilterVisibleCount(null)
       editorView.current?.dispatch({
-        changes: { from: 0, to: editorView.current.state.doc.length, insert: loaded.content },
+        changes: { from: 0, to: editorView.current.state.doc.length, insert: normalizedContent },
       })
-      setTodayTaskSummary(summarizeTodayTasks(loaded.content))
-      setCurrentFileRefs(collectFileRefs(loaded.content))
-      setSaveState('saved')
+      setTodayTaskSummary(summarizeTodayTasks(normalizedContent))
+      setCurrentFileRefs(collectFileRefs(normalizedContent))
+      setSaveState(normalizedContent === loaded.content ? 'saved' : 'dirty')
     } catch {
       setSaveState('error')
     }
@@ -789,7 +799,8 @@ function EditorApp() {
     }
 
     try {
-      const files = await loadViewFiles(db, currentUser.uid, selectors)
+      const loadedFiles = await loadViewFiles(db, currentUser.uid, selectors)
+      const files = loadedFiles.map((file) => ({ ...file, content: normalizeDocumentText(file.content) }))
       const tasks = createViewTasks(aggregateTaskLines(files))
       parkedTextRef.current = ''
       filterActiveRef.current = false
@@ -799,10 +810,10 @@ function EditorApp() {
       setFilterQuery('')
       setFilterVisibleCount(null)
       viewFilesRef.current = new Map(files.map((file) => [file.name, { ...file }]))
-      viewBaseFilesRef.current = new Map(files.map((file) => [file.name, { ...file }]))
+      viewBaseFilesRef.current = new Map(loadedFiles.map((file) => [file.name, { ...file }]))
       renderVirtualTasks(tasks)
       setTodayTaskSummary(summarizeViewFiles(files))
-      setSaveState('idle')
+      setSaveState(files.some((file, index) => file.content !== loadedFiles[index]?.content) ? 'dirty' : 'idle')
     } catch {
       setSaveState('error')
     }
@@ -869,18 +880,18 @@ function EditorApp() {
     const filterActive = filterActiveRef.current
     const restoreTarget = captureCursorRestoreTarget(view)
     const restoreOffset = cursorOffsetInScroller(view, selectionHead)
-    const visibleTextToSave = filterActive ? normalizeDocumentText(editorText) : editorText
-    const textToSave = filterActive
-      ? joinFilterParts(parkedTextRef.current, visibleTextToSave)
-      : editorText
-    const normalized = filterActive ? textToSave : normalizeDocumentText(textToSave)
+    const textToSave = filterActive ? joinFilterParts(parkedTextRef.current, editorText) : editorText
+    const normalized = normalizeDocumentText(textToSave)
 
     try {
       await saveFile(db, currentUser.uid, currentFileName, normalized)
       if (filterActive) {
-        const nextSelection = findSaveCursorPosition(visibleTextToSave, restoreTarget, selectionHead)
+        const nextParts = splitForFilter(normalized, filterQueryRef.current)
+        parkedTextRef.current = nextParts.parkedText
+        setFilterVisibleCount(nextParts.visibleCount)
+        const nextSelection = findSaveCursorPosition(nextParts.visibleText, restoreTarget, selectionHead)
         view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: visibleTextToSave },
+          changes: { from: 0, to: view.state.doc.length, insert: nextParts.visibleText },
           selection: { anchor: nextSelection },
           scrollIntoView: true,
         })
@@ -1735,8 +1746,7 @@ function EditorApp() {
         return
       }
     }
-    const url = `${window.location.origin}${window.location.pathname}#/files/${encodeURIComponent(nextName)}`
-    window.open(url, '_blank', 'noopener,noreferrer')
+    window.open(fileUrl(nextName), '_blank', 'noopener,noreferrer')
   }, [])
 
   const openRef = useCallback(async () => {
@@ -2077,6 +2087,17 @@ function EditorApp() {
               return true
             }
             return false
+          },
+          copy(event, view) {
+            if (!view.state.selection.ranges.some((range) => !range.empty)) return false
+            const selection = view.state.selection.main
+            // Selection copying must take precedence over our no-selection
+            // "copy whole line" shortcut.  Recording it here also covers
+            // browser and CodeMirror copy paths that do not reach keydown.
+            event.clipboardData?.setData('text/plain', view.state.sliceDoc(selection.from, selection.to))
+            event.preventDefault()
+            lineClipboardRef.current = { kind: 'text' }
+            return true
           },
           paste(event, view) {
             // In an Execution view each displayed row can belong to a
