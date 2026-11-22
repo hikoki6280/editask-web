@@ -9,7 +9,7 @@ import {
   splitForFilter,
   type FilterParts,
 } from './domain/filter'
-import { isMemoDelimiter } from './domain/documentStructure'
+import { classifyDocumentLines, isMemoDelimiter } from './domain/documentStructure'
 import { findHttpUrls } from './domain/httpUrls'
 import {
   aggregateTaskLines,
@@ -347,6 +347,11 @@ function firstNonEmptyLine(text: string): string | undefined {
 
 function normalizeRestoreLine(lineText: string): string {
   return firstNonEmptyLine(normalizeDocumentText(lineText)) ?? lineText
+}
+
+function isMemoLineAt(view: EditorView, position: number): boolean {
+  const line = view.state.doc.lineAt(position)
+  return classifyDocumentLines(view.state.doc.toString())[line.number - 1] !== 'content'
 }
 
 function findMemoRegion(text: string): { from: number; to: number } | undefined {
@@ -1487,6 +1492,10 @@ function EditorApp() {
     if (view.state.selection.ranges.some((range) => !range.empty)) return false
 
     const cursor = view.state.selection.main.head
+    if (isMemoLineAt(view, cursor)) {
+      view.dispatch({ changes: { from: cursor, to: cursor, insert: '\n' }, selection: { anchor: cursor + 1 } })
+      return true
+    }
     const currentLine = view.state.doc.lineAt(cursor)
     // At a line's beginning, Enter creates a row above it, so inherit from
     // that new row's actual upper neighbor. Otherwise the current row is the
@@ -1512,7 +1521,16 @@ function EditorApp() {
   const insertDocumentTaskLineBelow = useCallback((view: EditorView) => {
     if (view.state.selection.ranges.some((range) => !range.empty)) return false
 
-    const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
+    const cursor = view.state.selection.main.head
+    const currentLine = view.state.doc.lineAt(cursor)
+    if (isMemoLineAt(view, cursor)) {
+      view.dispatch({
+        changes: { from: currentLine.to, to: currentLine.to, insert: '\n' },
+        selection: { anchor: currentLine.to + 1 },
+        scrollIntoView: true,
+      })
+      return true
+    }
     const currentTask = parseTaskLine(currentLine.text)
     const date = currentTask.raw === undefined && currentTask.date ? currentTask.date : todayJst()
     const prefix = `${formatTaskLine({ date, dow: weekdayForDate(date), desc: '', attrs: {} })} `
