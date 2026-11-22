@@ -1,6 +1,6 @@
 import { Annotation, Compartment, EditorSelection, EditorState, Prec, type Extension } from '@codemirror/state'
 import { keymap, type ViewUpdate } from '@codemirror/view'
-import { closeSearchPanel, openSearchPanel, searchPanelOpen, selectNextOccurrence } from '@codemirror/search'
+import { closeSearchPanel, getSearchQuery, openSearchPanel, search, SearchQuery, selectNextOccurrence, setSearchQuery } from '@codemirror/search'
 import { basicSetup, EditorView } from 'codemirror'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
@@ -26,6 +26,7 @@ import {
   type SourcedTaskLine,
 } from './domain/editaskText'
 import { editaskHighlightExtensions } from './editor/editaskExtensions'
+import { createFilteredSearchPanel } from './editor/filteredSearchPanel'
 import { sourceGutter } from './editor/sourceGutter'
 import { buildFileQuickSearchCandidates, quickSearchFiles } from './domain/fileQuickSearch'
 import { db, firebaseEnabled } from './firebase/client'
@@ -55,11 +56,6 @@ type CursorRestoreTarget = {
   trimmedColumn: number
   completed: boolean
   memoOffset?: number
-}
-
-type FilterInitialQuery = {
-  query: string
-  source: 'selection' | 'ref' | 'none'
 }
 
 type DiffPreview = {
@@ -211,9 +207,13 @@ function sourceMapForTasks(tasks: SourcedTaskLine[]): Map<number, string> {
   return new Map(tasks.map((task, index) => [index + 1, task.source]))
 }
 
-function visibleViewTasks<T extends SourcedTaskLine>(tasks: T[], query: string): T[] {
-  const needle = query.trim()
-  return needle ? tasks.filter((task) => task.line.includes(needle)) : tasks
+function queryMatchesLine(query: SearchQuery, line: string): boolean {
+  if (!query.valid) return false
+  return !query.getCursor(EditorState.create({ doc: line })).next().done
+}
+
+function visibleViewTasks<T extends SourcedTaskLine>(tasks: T[], query: SearchQuery | null): T[] {
+  return query?.valid ? tasks.filter((task) => queryMatchesLine(query, task.line)) : tasks
 }
 
 function summarizeViewFiles(files: Iterable<EditaskFile>) {
@@ -402,7 +402,6 @@ function EditorApp() {
   const { user, signOutUser } = useAuthUser()
   const editorHost = useRef<HTMLDivElement | null>(null)
   const editorView = useRef<EditorView | null>(null)
-  const filterInputRef = useRef<HTMLInputElement | null>(null)
   const quickSearchInputRef = useRef<HTMLInputElement | null>(null)
   const shortcutHelpRef = useRef<HTMLDivElement | null>(null)
   const sessionMenuRef = useRef<HTMLDivElement | null>(null)
@@ -410,9 +409,10 @@ function EditorApp() {
   const fileNameRef = useRef(fileNameFromHash())
   const filterActiveRef = useRef(false)
   const filterOpenRef = useRef(false)
-  const filterQueryRef = useRef('')
+  const filterQueryRef = useRef<SearchQuery | null>(null)
+  const closeFilterRef = useRef<() => void>(() => undefined)
+  const applyFilterRef = useRef<(query: SearchQuery) => void>(() => undefined)
   const saveStateRef = useRef<SaveState>('idle')
-  const skipNextFilterEffectRef = useRef(false)
   const parkedTextRef = useRef('')
   const pendingRemoteFileRef = useRef<EditaskFile | null>(null)
   const sourceGutterCompartment = useRef(new Compartment())
@@ -429,10 +429,8 @@ function EditorApp() {
   const viewOnly = viewSpec !== undefined
   const viewOnlyRef = useRef(viewOnly)
   const [fileName, setFileName] = useState(fileNameFromHash)
-  const [filterQuery, setFilterQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
   const [filterActive, setFilterActive] = useState(false)
-  const [filterVisibleCount, setFilterVisibleCount] = useState<number | null>(null)
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [conflictModalOpen, setConflictModalOpen] = useState(false)
   const [pendingRemoteFile, setPendingRemoteFile] = useState<EditaskFile | null>(null)
@@ -481,10 +479,6 @@ function EditorApp() {
   useEffect(() => {
     filterOpenRef.current = filterOpen
   }, [filterOpen])
-
-  useEffect(() => {
-    filterQueryRef.current = filterQuery
-  }, [filterQuery])
 
   useEffect(() => {
     saveStateRef.current = saveState
@@ -729,8 +723,7 @@ function EditorApp() {
       filterOpenRef.current = false
       setFilterActive(false)
       setFilterOpen(false)
-      setFilterQuery('')
-      setFilterVisibleCount(null)
+      filterQueryRef.current = null
       editorView.current?.dispatch({
         changes: { from: 0, to: editorView.current.state.doc.length, insert: normalizedContent },
       })
@@ -757,7 +750,7 @@ function EditorApp() {
       ...includeTaskIds,
     ])
     const visible = refreshFilter
-      ? visibleViewTasks(tasks, filterActiveRef.current ? filterQueryRef.current : '')
+      ? visibleViewTasks(tasks, filterActiveRef.current ? filterQueryRef.current : null)
       : filterActiveRef.current
         ? tasks.filter((task) => visibleIds.has(task.id))
         : tasks
@@ -787,7 +780,6 @@ function EditorApp() {
     })
     setViewSources(sourceMapForTasks(visible))
     setCurrentFileRefs(collectFileRefs(tasks.map((task) => task.line).join('\n')))
-    if (filterActiveRef.current) setFilterVisibleCount(visible.length)
   }, [])
 
   const loadVirtualView = useCallback(async () => {
@@ -807,8 +799,7 @@ function EditorApp() {
       filterOpenRef.current = false
       setFilterActive(false)
       setFilterOpen(false)
-      setFilterQuery('')
-      setFilterVisibleCount(null)
+      filterQueryRef.current = null
       viewFilesRef.current = new Map(files.map((file) => [file.name, { ...file }]))
       viewBaseFilesRef.current = new Map(loadedFiles.map((file) => [file.name, { ...file }]))
       renderVirtualTasks(tasks)
@@ -886,9 +877,8 @@ function EditorApp() {
     try {
       await saveFile(db, currentUser.uid, currentFileName, normalized)
       if (filterActive) {
-        const nextParts = splitForFilter(normalized, filterQueryRef.current)
+        const nextParts = splitForFilter(normalized, (line) => queryMatchesLine(filterQueryRef.current!, line))
         parkedTextRef.current = nextParts.parkedText
-        setFilterVisibleCount(nextParts.visibleCount)
         const nextSelection = findSaveCursorPosition(nextParts.visibleText, restoreTarget, selectionHead)
         view.dispatch({
           changes: { from: 0, to: view.state.doc.length, insert: nextParts.visibleText },
@@ -920,7 +910,6 @@ function EditorApp() {
     parkedTextRef.current = parts.parkedText
     filterActiveRef.current = true
     setFilterActive(true)
-    setFilterVisibleCount(parts.visibleCount)
     const restorePosition = restore
       ? findLinePosition(parts.visibleText, restore.lineText, restore.column)
       : undefined
@@ -937,18 +926,18 @@ function EditorApp() {
     setSaveState((state) => (state === 'saving' || state === 'conflict' ? state : 'dirty'))
   }, [])
 
-  const applyViewFilter = useCallback((query: string) => {
-    const needle = query.trim()
-    filterActiveRef.current = Boolean(needle)
-    setFilterActive(Boolean(needle))
-    setFilterVisibleCount(needle ? visibleViewTasks(viewTasksRef.current, needle).length : null)
+  const applyViewFilter = useCallback((query: SearchQuery) => {
+    filterQueryRef.current = query
+    filterActiveRef.current = query.valid
+    setFilterActive(query.valid)
     renderVirtualTasks(viewTasksRef.current)
   }, [renderVirtualTasks])
 
   const applyFilter = useCallback(
-    (query: string) => {
+    (query: SearchQuery) => {
       const view = editorView.current
       if (!view) return
+      filterQueryRef.current = query
       if (viewOnly) {
         applyViewFilter(query)
         return
@@ -956,27 +945,29 @@ function EditorApp() {
       const baseText = filterActiveRef.current
         ? normalizeDocumentText(joinFilterParts(parkedTextRef.current, view.state.doc.toString()))
         : view.state.doc.toString()
-      applyFilterParts(splitForFilter(baseText, query))
+      if (!query.valid) {
+        if (!filterActiveRef.current) return
+        const restoreTarget = captureCursorRestoreTarget(view)
+        const selectionHead = view.state.selection.main.head
+        const restoreOffset = cursorOffsetInScroller(view, selectionHead)
+        const restored = normalizeDocumentText(baseText)
+        const restorePosition = findSaveCursorPosition(restored, restoreTarget, selectionHead)
+        parkedTextRef.current = ''
+        filterActiveRef.current = false
+        setFilterActive(false)
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: restored },
+          selection: { anchor: restorePosition },
+          scrollIntoView: true,
+        })
+        restoreCursorOffsetInScroller(view, restorePosition, restoreOffset)
+        setSaveState((state) => (state === 'saving' || state === 'conflict' ? state : 'dirty'))
+        return
+      }
+      applyFilterParts(splitForFilter(baseText, (line) => queryMatchesLine(query, line)))
     },
-    [applyFilterParts, applyViewFilter, viewOnly],
+    [applyFilterParts, applyViewFilter, captureCursorRestoreTarget, viewOnly],
   )
-
-  const getFilterInitialQuery = useCallback((view: EditorView): FilterInitialQuery => {
-    const selectedText = view.state.sliceDoc(
-      view.state.selection.main.from,
-      view.state.selection.main.to,
-    )
-    const selectedLine = selectedText
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean)
-    if (selectedLine) return { query: selectedLine, source: 'selection' }
-
-    const line = view.state.doc.lineAt(view.state.selection.main.head)
-    const ref = getRefValueFromLine(line.text)
-    if (!ref || isUrlRef(ref)) return { query: '', source: 'none' }
-    return { query: ref.replace(/\.txt$/i, ''), source: 'ref' }
-  }, [])
 
   const closeFilter = useCallback(() => {
     const view = editorView.current
@@ -984,9 +975,8 @@ function EditorApp() {
       filterActiveRef.current = false
       filterOpenRef.current = false
       setFilterOpen(false)
-      setFilterQuery('')
+      filterQueryRef.current = null
       setFilterActive(false)
-      setFilterVisibleCount(null)
       parkedTextRef.current = ''
       return
     }
@@ -995,10 +985,10 @@ function EditorApp() {
       filterActiveRef.current = false
       filterOpenRef.current = false
       setFilterOpen(false)
-      setFilterQuery('')
+      filterQueryRef.current = null
       setFilterActive(false)
-      setFilterVisibleCount(null)
       renderVirtualTasks(viewTasksRef.current)
+      view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: '' })) })
       view.focus()
       return
     }
@@ -1006,8 +996,8 @@ function EditorApp() {
     if (!filterActiveRef.current) {
       filterOpenRef.current = false
       setFilterOpen(false)
-      setFilterQuery('')
-      setFilterVisibleCount(null)
+      filterQueryRef.current = null
+      view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: '' })) })
       view.focus()
       return
     }
@@ -1024,9 +1014,8 @@ function EditorApp() {
     filterActiveRef.current = false
     filterOpenRef.current = false
     setFilterOpen(false)
-    setFilterQuery('')
+    filterQueryRef.current = null
     setFilterActive(false)
-    setFilterVisibleCount(null)
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: normalized },
       selection: { anchor: restorePosition },
@@ -1034,38 +1023,24 @@ function EditorApp() {
     })
     restoreCursorOffsetInScroller(view, restorePosition, restoreOffset)
     setSaveState((state) => (state === 'saving' || state === 'conflict' ? state : 'dirty'))
+    view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: '' })) })
     view.focus()
   }, [captureCursorRestoreTarget, renderVirtualTasks, viewOnly])
 
   const openFilter = useCallback(() => {
     const view = editorView.current
-    const initialQuery = view ? getFilterInitialQuery(view) : { query: '', source: 'none' as const }
-    const restore = view ? captureCursorRestoreTarget(view) : undefined
+    if (!view) return false
+    openSearchPanel(view)
     filterOpenRef.current = true
     setFilterOpen(true)
-    if (initialQuery.query && view) {
-      setFilterQuery(initialQuery.query)
-      const baseText = filterActiveRef.current
-        ? normalizeDocumentText(joinFilterParts(parkedTextRef.current, view.state.doc.toString()))
-        : view.state.doc.toString()
-      skipNextFilterEffectRef.current = true
-      if (viewOnly) applyViewFilter(initialQuery.query)
-      else applyFilterParts(splitForFilter(baseText, initialQuery.query), restore)
-    } else {
-      setFilterQuery('')
-    }
-    window.setTimeout(() => {
-      if (initialQuery.source === 'ref' || initialQuery.source === 'selection') {
-        view?.focus()
-        return
-      }
-      filterInputRef.current?.focus()
-      filterInputRef.current?.select()
-    }, 0)
-  }, [applyFilterParts, applyViewFilter, captureCursorRestoreTarget, getFilterInitialQuery, viewOnly])
+    applyFilter(getSearchQuery(view.state))
+    return true
+  }, [applyFilter])
 
   const toggleFilter = useCallback(() => {
     if (filterOpenRef.current) {
+      const view = editorView.current
+      if (view) closeSearchPanel(view)
       closeFilter()
     } else {
       openFilter()
@@ -1074,20 +1049,9 @@ function EditorApp() {
   }, [closeFilter, openFilter])
 
   useEffect(() => {
-    const handleGlobalFilterShortcut = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || !event.shiftKey || event.key.toLowerCase() !== 'f') return
-      if (event.defaultPrevented) return
-
-      const target = event.target instanceof Element ? event.target : undefined
-      if (target?.closest('input, textarea, select')) return
-
-      event.preventDefault()
-      toggleFilter()
-    }
-
-    window.addEventListener('keydown', handleGlobalFilterShortcut)
-    return () => window.removeEventListener('keydown', handleGlobalFilterShortcut)
-  }, [toggleFilter])
+    closeFilterRef.current = closeFilter
+    applyFilterRef.current = applyFilter
+  }, [applyFilter, closeFilter])
 
   useEffect(() => {
     const handleGlobalSidebarShortcut = (event: KeyboardEvent) => {
@@ -1109,13 +1073,6 @@ function EditorApp() {
     window.addEventListener('click', closeContextMenu)
     return () => window.removeEventListener('click', closeContextMenu)
   }, [fileContextMenu])
-
-  const toggleSearchPanel = useCallback((view: EditorView) => {
-    if (searchPanelOpen(view.state)) {
-      return closeSearchPanel(view)
-    }
-    return openSearchPanel(view)
-  }, [])
 
   const selectedViewTasks = useCallback((view: EditorView): ViewTask[] => {
     const lineNumbers = new Set<number>()
@@ -1794,8 +1751,7 @@ function EditorApp() {
     filterOpenRef.current = false
     setFilterActive(false)
     setFilterOpen(false)
-    setFilterQuery('')
-    setFilterVisibleCount(null)
+    filterQueryRef.current = null
     setConflictModalOpen(false)
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: remoteContent },
@@ -1869,22 +1825,6 @@ function EditorApp() {
   }, [currentEditorFullText, fileName, user, viewOnly])
 
   useEffect(() => {
-    if (!filterOpen) return undefined
-    if (skipNextFilterEffectRef.current) {
-      skipNextFilterEffectRef.current = false
-      return undefined
-    }
-    if (!filterQuery.trim() && !filterActiveRef.current) {
-      setFilterVisibleCount(null)
-      return undefined
-    }
-    const timer = window.setTimeout(() => {
-      applyFilter(filterQuery)
-    }, 350)
-    return () => window.clearTimeout(timer)
-  }, [applyFilter, filterOpen, filterQuery])
-
-  useEffect(() => {
     if (!editorHost.current || editorView.current) return undefined
 
     editorView.current = new EditorView({
@@ -1892,6 +1832,7 @@ function EditorApp() {
       doc: '',
       extensions: [
         editaskSetup,
+        search({ createPanel: createFilteredSearchPanel({ onClose: () => closeFilterRef.current() }) }),
         sourceGutterCompartment.current.of([]),
         readOnlyCompartment.current.of([
           EditorState.readOnly.of(false),
@@ -1923,15 +1864,26 @@ function EditorApp() {
           keymap.of([
             {
               key: 'Mod-f',
-              run: toggleSearchPanel,
+              run: openFilter,
               preventDefault: true,
               scope: 'editor search-panel',
             },
             {
               key: 'Mod-h',
-              run: toggleSearchPanel,
+              run: openFilter,
               preventDefault: true,
               scope: 'editor search-panel',
+            },
+            {
+              key: 'Escape',
+              run: (view) => {
+                if (!filterOpenRef.current) return false
+                closeSearchPanel(view)
+                closeFilterRef.current()
+                return true
+              },
+              preventDefault: true,
+              scope: 'search-panel',
             },
             {
               key: 'Mod-Shift-d',
@@ -1979,6 +1931,12 @@ function EditorApp() {
           ]),
         ),
         EditorView.updateListener.of((update) => {
+          const searchQueryChanged = update.transactions.some((transaction) =>
+            transaction.effects.some((effect) => effect.is(setSearchQuery)),
+          )
+          if (searchQueryChanged && filterOpenRef.current) {
+            window.setTimeout(() => applyFilterRef.current(getSearchQuery(update.view.state)), 0)
+          }
           if (update.docChanged) {
             const isDirectVirtualEdit =
               viewOnlyRef.current &&
@@ -1994,9 +1952,6 @@ function EditorApp() {
               ? joinFilterParts(parkedTextRef.current, update.state.doc.toString())
               : update.state.doc.toString()
             setCurrentFileRefs(collectFileRefs(currentText))
-            if (filterActiveRef.current) {
-              setFilterVisibleCount(update.state.doc.length > 0 ? update.state.doc.lines : 0)
-            }
             if (!viewOnlyRef.current) {
               setSaveState((state) => (state === 'saving' || state === 'conflict' ? state : 'dirty'))
             }
@@ -2081,11 +2036,6 @@ function EditorApp() {
               void openRef()
               return true
             }
-            if (event.key === 'Escape' && filterOpenRef.current) {
-              event.preventDefault()
-              closeFilter()
-              return true
-            }
             return false
           },
           copy(event, view) {
@@ -2145,7 +2095,7 @@ function EditorApp() {
     syncVirtualTaskEdits,
     insertViewTask,
     toggleCurrentLineStartEnd,
-    toggleSearchPanel,
+    openFilter,
     viewOnly,
   ])
 
@@ -2512,42 +2462,6 @@ function EditorApp() {
         </div>
       )}
 
-      {filterOpen && (
-        <section className="filter-bar">
-          <label htmlFor="filter-input">Filter</label>
-          <input
-            id="filter-input"
-            ref={filterInputRef}
-            value={filterQuery}
-            onChange={(event) => setFilterQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'f') {
-                event.preventDefault()
-                closeFilter()
-                return
-              }
-              if (event.key === 'Escape') {
-                closeFilter()
-              }
-            }}
-            placeholder="Search"
-          />
-          <span>
-            {filterActive
-              ? `${filterVisibleCount ?? 0} visible lines`
-              : 'Type to filter lines'}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              closeFilter()
-            }}
-          >
-            Close
-          </button>
-        </section>
-      )}
-
       <section className="workspace">
         <div className="editor-pane" ref={editorHost} />
       </section>
@@ -2591,7 +2505,7 @@ function EditorApp() {
               <dl>
                 <div><dt>Ctrl+B</dt><dd>サイドバー</dd></div>
                 <div><dt>Ctrl+Q</dt><dd>開始・完了</dd></div>
-                <div><dt>Ctrl+Shift+F</dt><dd>Filter</dd></div>
+                <div><dt>Ctrl+F / Ctrl+H</dt><dd>Filter / Replace</dd></div>
                 <div><dt>Ctrl+Shift+↑/↓</dt><dd>日付を移動</dd></div>
                 <div><dt>Ctrl+R</dt><dd>ref を開く</dd></div>
                 <div><dt>Ctrl+クリック</dt><dd>URL / ref を開く</dd></div>

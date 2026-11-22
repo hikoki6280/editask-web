@@ -7,6 +7,8 @@ export type FilterParts = {
   visibleCount: number
 }
 
+export type FilterMatcher = (line: string) => boolean
+
 function joinLines(lines: string[]): string {
   return lines.join('\n')
 }
@@ -21,9 +23,10 @@ export function joinFilterParts(parkedText: string, visibleText: string): string
   return `${parkedText}\n${visibleText}`
 }
 
-export function splitForFilter(text: string, query: string): FilterParts {
-  const needle = query.trim()
-  if (!needle) {
+export function splitForFilter(text: string, query: string | FilterMatcher): FilterParts {
+  const matcher: FilterMatcher | undefined =
+    typeof query === 'function' ? query : query.trim() ? (line) => line.includes(query.trim()) : undefined
+  if (!matcher) {
     return {
       parkedText: '',
       visibleText: text,
@@ -43,7 +46,7 @@ export function splitForFilter(text: string, query: string): FilterParts {
 
     lines.forEach((line) => {
       const isSeparator = isSeparatorLine(line)
-      const isMatch = line.includes(needle)
+      const isMatch = matcher(line)
 
       if (isSeparator || isMatch) {
         visible.push(line)
