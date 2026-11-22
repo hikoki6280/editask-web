@@ -852,6 +852,13 @@
   color: #c62828;
 }
 
+.cm-editask-rep-preview {
+  color: #5f6368;
+  font-size: 12px;
+  font-style: italic;
+  user-select: none;
+}
+
 .cm-editask-memo {
   color: inherit;
   background: transparent;

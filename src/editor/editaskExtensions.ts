@@ -1,10 +1,12 @@
 ﻿import { RangeSetBuilder, StateField, type Text } from '@codemirror/state'
-import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view'
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view'
 import { isMemoDelimiter, type DocumentLineKind } from '../domain/documentStructure'
 import {
+  formatDateWithWeekday,
   isCompletedTaskLine,
   isStartedTaskLine,
   isUrlRef,
+  nextRecurringDate,
   parseEstimateMinutes,
   parseTaskLine,
   taskDisplaySection,
@@ -27,6 +29,26 @@ const startedLine = Decoration.line({ class: 'cm-editask-started' })
 const automaticSectionLine = Decoration.line({ class: 'cm-editask-auto-section' })
 const overdueLine = Decoration.line({ class: 'cm-editask-overdue' })
 const criticalOverdueLine = Decoration.line({ class: 'cm-editask-overdue-critical' })
+
+class RepPreviewWidget extends WidgetType {
+  private readonly text: string
+
+  constructor(text: string) {
+    super()
+    this.text = text
+  }
+
+  eq(other: RepPreviewWidget) {
+    return this.text === other.text
+  }
+
+  toDOM() {
+    const element = document.createElement('span')
+    element.className = 'cm-editask-rep-preview'
+    element.textContent = ` 次回: ${this.text}`
+    return element
+  }
+}
 
 const tokenRe = /\b(?<key>rep|days|hold|m|ref|r|overdue):(?<val>\S+)/g
 const dateLineRe =
@@ -246,8 +268,25 @@ function buildDecorations(view: EditorView, fileNames: ReadonlySet<string> | und
   return builder.finish()
 }
 
+function buildRepPreview(view: EditorView): DecorationSet {
+  const builder = new RangeSetBuilder<Decoration>()
+  const cursor = view.state.selection.main.head
+  const line = view.state.doc.lineAt(cursor)
+  const match = /\brep:(\S+)/.exec(line.text)
+  if (!match || match.index === undefined) return builder.finish()
+
+  const from = line.from + match.index
+  const to = from + match[0].length
+  if (cursor < from || cursor > to) return builder.finish()
+  const nextDate = nextRecurringDate(line.text)
+  if (nextDate) {
+    builder.add(to, to, Decoration.widget({ widget: new RepPreviewWidget(formatDateWithWeekday(nextDate)), side: 1 }))
+  }
+  return builder.finish()
+}
+
 function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined) {
-  return ViewPlugin.fromClass(
+  const syntaxHighlight = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet
 
@@ -263,6 +302,25 @@ function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined) {
     },
     { decorations: (plugin) => plugin.decorations },
   )
+
+  const repPreview = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet
+
+      constructor(view: EditorView) {
+        this.decorations = buildRepPreview(view)
+      }
+
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+          this.decorations = buildRepPreview(update.view)
+        }
+      }
+    },
+    { decorations: (plugin) => plugin.decorations },
+  )
+
+  return [syntaxHighlight, repPreview]
 }
 
 export function editaskHighlightExtensions(fileNames?: ReadonlySet<string>) {

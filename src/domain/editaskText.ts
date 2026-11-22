@@ -47,6 +47,7 @@ export type SourcedTaskLine = {
 const LINE_RE =
   /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{2}\/\d{2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
 const TOKEN_RE = /\b(?<key>rep|days|hold|m|ref|r|overdue):(?<val>\S+)/g
+const POSITIVE_PRODUCT_RE = /^\d+(?:\*\d+)*$/
 const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{2})\/(?<d>\d{2})(?<off>[+-]\d+)/g
 const SHORT_N_RE = /^\s*n(?<off>[+-]\d+)?\s+(?<desc>.+)$/
 const SHORT_MMDD_RE = /^\s*(?<m>\d{1,2})\/(?<d>\d{1,2})(?:\s+(?<desc>.*))?$/
@@ -160,8 +161,8 @@ function parseAttrs(text: string): TaskAttrs {
     const val = match.groups?.val ?? ''
 
     if (key === 'rep') {
-      const rep = Number(val)
-      if (Number.isInteger(rep) && rep >= 1) attrs.rep = rep
+      const rep = parsePositiveProduct(val)
+      if (rep !== undefined) attrs.rep = rep
     } else if (key === 'days') {
       if (/^\d+$/.test(val)) {
         const monthday = Number(val)
@@ -193,6 +194,17 @@ function parseAttrs(text: string): TaskAttrs {
     }
   }
   return attrs
+}
+
+function parsePositiveProduct(value: string): number | undefined {
+  if (!POSITIVE_PRODUCT_RE.test(value)) return undefined
+  let product = 1
+  for (const factorText of value.split('*')) {
+    const factor = Number(factorText)
+    product *= factor
+    if (!Number.isSafeInteger(product) || factor < 1) return undefined
+  }
+  return product
 }
 
 export function parseTaskLine(line: string): Task {
@@ -486,6 +498,15 @@ function nextDateWithAttrs(base: DateOnly, attrs: TaskAttrs): DateOnly | undefin
   return nextDate
 }
 
+export function nextRecurringDate(line: string): DateOnly | undefined {
+  const task = parseTaskLine(line)
+  return task.raw === undefined && task.date ? nextDateWithAttrs(task.date, task.attrs) : undefined
+}
+
+export function formatDateWithWeekday(date: DateOnly): string {
+  return `${formatDate(date)} ${deriveDow(date)}`
+}
+
 export type ToggleTaskStartEndResult = {
   line: string
   ended: boolean
@@ -505,7 +526,7 @@ export function toggleTaskStartEndLineWithNext(
 
   if (task.start && !task.end) {
     const endedTask = { ...task, end: nowText }
-    const nextDate = task.date ? nextDateWithAttrs(task.date, task.attrs) : undefined
+    const nextDate = nextRecurringDate(line)
     const nextLine = nextDate
       ? formatTaskLine({
           ...task,
