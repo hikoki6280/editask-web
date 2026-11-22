@@ -73,8 +73,8 @@ type ViewTask = SourcedTaskLine & { id: string }
 type ViewClipboardTask = Pick<ViewTask, 'line' | 'source'>
 type LineClipboard =
   | { kind: 'text' }
-  | { kind: 'documentLine'; lines: string[] }
-  | { kind: 'viewTask'; tasks: ViewClipboardTask[] }
+  | { kind: 'documentLine'; lines: string[]; hasMarker: boolean }
+  | { kind: 'viewTask'; tasks: ViewClipboardTask[]; hasMarker: boolean }
   | null
 type RenderVirtualTasksOptions = {
   cursorTarget?: ViewCursorTarget
@@ -83,6 +83,7 @@ type RenderVirtualTasksOptions = {
 }
 
 const virtualDocumentChange = Annotation.define<boolean>()
+const LINE_CLIPBOARD_MIME = 'web application/x-editask-line'
 
 type FileTreeNode = {
   label: string
@@ -216,6 +217,32 @@ function visibleViewTasks<T extends SourcedTaskLine>(tasks: T[], query: SearchQu
   return query?.valid ? tasks.filter((task) => queryMatchesLine(query, task.line)) : tasks
 }
 
+function lineClipboardText(clipboard: LineClipboard): string | undefined {
+  if (!clipboard || clipboard.kind === 'text') return undefined
+  return clipboard.kind === 'viewTask'
+    ? clipboard.tasks.map((task) => task.line).join('\n')
+    : clipboard.lines.join('\n')
+}
+
+async function writeLineClipboard(text: string): Promise<boolean> {
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          'text/plain': new Blob([text], { type: 'text/plain' }),
+          [LINE_CLIPBOARD_MIME]: new Blob(['1'], { type: LINE_CLIPBOARD_MIME }),
+        }),
+      ])
+      return true
+    } catch {
+      // Fall back to plain text in browsers that do not permit web custom
+      // clipboard formats.
+    }
+  }
+  await navigator.clipboard?.writeText(text)
+  return false
+}
+
 function summarizeViewFiles(files: Iterable<EditaskFile>) {
   let remaining = 0
   let completed = 0
@@ -296,6 +323,14 @@ function buildLineDiffPreview(localText: string, remoteText: string, maxLines = 
     localOverflow: Math.max(0, localOnly.length - maxLines),
     remoteOverflow: Math.max(0, remoteOnly.length - maxLines),
   }
+}
+
+function hasSameDocumentContent(localText: string, remoteText: string): boolean {
+  // Firestore may return legacy files with CRLF line endings while the editor
+  // consistently keeps its in-memory document as LF. That is not a content
+  // conflict and must not interrupt an active filter.
+  const normalizeLineEndings = (text: string) => text.replace(/\r\n?|\n/g, '\n')
+  return normalizeLineEndings(localText) === normalizeLineEndings(remoteText)
 }
 
 function firstNonEmptyLine(text: string): string | undefined {
@@ -1097,15 +1132,30 @@ function EditorApp() {
     const tasks = selectedViewTasks(view)
     if (tasks.length === 0) return true
     const copiedTasks = tasks.map(({ line, source }) => ({ line, source }))
-    lineClipboardRef.current = { kind: 'viewTask', tasks: copiedTasks }
-    void navigator.clipboard?.writeText(tasks.map((task) => task.line).join('\n')).catch(() => undefined)
+    const clipboard: LineClipboard = { kind: 'viewTask', tasks: copiedTasks, hasMarker: false }
+    lineClipboardRef.current = clipboard
+    const text = tasks.map((task) => task.line).join('\n')
+    void writeLineClipboard(text)
+      .then((hasMarker) => {
+        if (lineClipboardRef.current === clipboard && clipboard.kind === 'viewTask') {
+          clipboard.hasMarker = hasMarker
+        }
+      })
+      .catch(() => undefined)
     return true
   }, [selectedViewTasks])
 
   const copyDocumentLine = useCallback((view: EditorView) => {
     const line = view.state.doc.lineAt(view.state.selection.main.head).text
-    lineClipboardRef.current = { kind: 'documentLine', lines: [line] }
-    void navigator.clipboard?.writeText(line).catch(() => undefined)
+    const clipboard: LineClipboard = { kind: 'documentLine', lines: [line], hasMarker: false }
+    lineClipboardRef.current = clipboard
+    void writeLineClipboard(line)
+      .then((hasMarker) => {
+        if (lineClipboardRef.current === clipboard && clipboard.kind === 'documentLine') {
+          clipboard.hasMarker = hasMarker
+        }
+      })
+      .catch(() => undefined)
     return true
   }, [])
 
@@ -1793,8 +1843,16 @@ function EditorApp() {
         }
 
         const currentContent = currentEditorFullText()
-        if (currentContent === remoteFile.content) {
+        if (hasSameDocumentContent(currentContent, remoteFile.content)) {
+          pendingRemoteFileRef.current = null
+          setPendingRemoteFile(null)
+          setConflictLocalContent('')
+          setConflictModalOpen(false)
           setLastSyncedUpdatedAt(remoteFile.updatedAt)
+          if (saveStateRef.current === 'conflict') {
+            saveStateRef.current = 'saved'
+            setSaveState('saved')
+          }
           return
         }
 
@@ -1997,13 +2055,6 @@ function EditorApp() {
               event.preventDefault()
               return viewOnlyRef.current ? copyViewTasks(view) : copyDocumentLine(view)
             }
-            if (modifierPressed && key === 'v') {
-              if (hasTextSelection || lineClipboardRef.current?.kind === 'text') return false
-              const pasted = viewOnlyRef.current ? pasteViewTasks(view) : pasteDocumentLines(view)
-              if (!pasted) return false
-              event.preventDefault()
-              return true
-            }
             if (modifierPressed && key === 'x') {
               if (hasTextSelection || !viewOnlyRef.current) {
                 if (hasTextSelection) lineClipboardRef.current = { kind: 'text' }
@@ -2050,15 +2101,33 @@ function EditorApp() {
             return true
           },
           paste(event, view) {
-            // In an Execution view each displayed row can belong to a
-            // different file.  Let the browser handle ordinary documents,
-            // but route text pasted into this view back through the source
-            // mapping before replacing the virtual document.
-            if (!viewOnlyRef.current) return false
             const text = event.clipboardData?.getData('text/plain')
             if (text === undefined) return false
-            event.preventDefault()
+
+            const clipboard = lineClipboardRef.current
+            const isCurrentLineCopy =
+              !view.state.selection.ranges.some((range) => !range.empty) &&
+              clipboard !== null &&
+              clipboard.kind !== 'text' &&
+              (!clipboard.hasMarker || event.clipboardData?.types.includes(LINE_CLIPBOARD_MIME)) &&
+              text === lineClipboardText(clipboard)
+
+            // Use the actual contents carried by this paste event. A normal
+            // copy made after a line copy (including in another app) replaces
+            // the system clipboard, so it must take precedence.
+            if (isCurrentLineCopy) {
+              const pasted = viewOnlyRef.current ? pasteViewTasks(view) : pasteDocumentLines(view)
+              if (!pasted) return false
+              event.preventDefault()
+              return true
+            }
+
             lineClipboardRef.current = { kind: 'text' }
+            // In an Execution view each displayed row can belong to a
+            // different file, so route ordinary text pastes through the
+            // source mapping rather than letting the native edit be rejected.
+            if (!viewOnlyRef.current) return false
+            event.preventDefault()
             return replaceViewTextRange(view, text)
           },
           cut(event, view) {
