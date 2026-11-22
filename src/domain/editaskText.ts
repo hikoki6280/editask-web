@@ -447,8 +447,11 @@ export function shiftTaskDateLine(
   if (compareDate(nextDate, task.date) === 0) return { line, changed: false }
 
   const shifted = { ...task, date: nextDate, dow: deriveDow(nextDate), raw: undefined }
+  const separator = !task.desc.trim() && /\s$/.test(line) ? ' ' : ''
   return {
-    line: formatTaskLine(compareDate(nextDate, today) > 0 && task.attrs.overdue ? withOverdue(shifted, undefined) : shifted),
+    line: `${formatTaskLine(
+      compareDate(nextDate, today) > 0 && task.attrs.overdue ? withOverdue(shifted, undefined) : shifted,
+    )}${separator}`,
     changed: true,
   }
 }

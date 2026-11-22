@@ -22,8 +22,11 @@ import {
   parseTaskLine,
   shiftTaskDateLine,
   summarizeTodayTasks,
+  todayJst,
   toggleTaskStartEndLineWithNext,
+  type DateOnly,
   type SourcedTaskLine,
+  type Task,
 } from './domain/editaskText'
 import { editaskHighlightExtensions } from './editor/editaskExtensions'
 import { createFilteredSearchPanel } from './editor/filteredSearchPanel'
@@ -222,6 +225,11 @@ function lineClipboardText(clipboard: LineClipboard): string | undefined {
   return clipboard.kind === 'viewTask'
     ? clipboard.tasks.map((task) => task.line).join('\n')
     : clipboard.lines.join('\n')
+}
+
+function weekdayForDate(date: DateOnly): Exclude<Task['dow'], undefined> {
+  const dayIndex = (Math.floor(Date.UTC(date.year, date.month - 1, date.day) / 86400000) + 4) % 7
+  return ['日', '月', '火', '水', '木', '金', '土'][dayIndex] as Exclude<Task['dow'], undefined>
 }
 
 async function writeLineClipboard(text: string): Promise<boolean> {
@@ -1475,6 +1483,48 @@ function EditorApp() {
     return true
   }, [renderVirtualTasks])
 
+  const insertDocumentTaskLine = useCallback((view: EditorView) => {
+    if (view.state.selection.ranges.some((range) => !range.empty)) return false
+
+    const cursor = view.state.selection.main.head
+    const currentLine = view.state.doc.lineAt(cursor)
+    // At a line's beginning, Enter creates a row above it, so inherit from
+    // that new row's actual upper neighbor. Otherwise the current row is the
+    // one immediately above the newly created row.
+    const referenceLine =
+      cursor === currentLine.from && currentLine.number > 1
+        ? view.state.doc.line(currentLine.number - 1)
+        : currentLine
+    const referenceTask = parseTaskLine(referenceLine.text)
+    const date = referenceTask.raw === undefined && referenceTask.date ? referenceTask.date : todayJst()
+    const prefix = `${formatTaskLine({ date, dow: weekdayForDate(date), desc: '', attrs: {} })} `
+
+    const insertAtBeginning = cursor === currentLine.from
+    const insert = insertAtBeginning ? `${prefix}\n` : `\n${prefix}`
+    view.dispatch({
+      changes: { from: cursor, to: cursor, insert },
+      selection: { anchor: cursor + (insertAtBeginning ? prefix.length : insert.length) },
+      scrollIntoView: true,
+    })
+    return true
+  }, [])
+
+  const insertDocumentTaskLineBelow = useCallback((view: EditorView) => {
+    if (view.state.selection.ranges.some((range) => !range.empty)) return false
+
+    const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
+    const currentTask = parseTaskLine(currentLine.text)
+    const date = currentTask.raw === undefined && currentTask.date ? currentTask.date : todayJst()
+    const prefix = `${formatTaskLine({ date, dow: weekdayForDate(date), desc: '', attrs: {} })} `
+    const insert = `\n${prefix}`
+    view.dispatch({
+      changes: { from: currentLine.to, to: currentLine.to, insert },
+      selection: { anchor: currentLine.to + insert.length },
+      scrollIntoView: true,
+    })
+    return true
+  }, [])
+
   const toggleViewTaskStartEnd = useCallback((view: EditorView) => {
     const lineNumbers = new Set<number>()
     if (view.state.selection.ranges.some((range) => !range.empty)) {
@@ -1950,7 +2000,12 @@ function EditorApp() {
             },
             {
               key: 'Enter',
-              run: (view) => (viewOnly ? insertViewTask(view) : false),
+              run: (view) => (viewOnly ? insertViewTask(view) : insertDocumentTaskLine(view)),
+              preventDefault: true,
+            },
+            {
+              key: 'Ctrl-Enter',
+              run: (view) => (viewOnly ? insertViewTask(view) : insertDocumentTaskLineBelow(view)),
               preventDefault: true,
             },
             {
@@ -2163,6 +2218,8 @@ function EditorApp() {
     shiftSelectedTaskDates,
     syncVirtualTaskEdits,
     insertViewTask,
+    insertDocumentTaskLine,
+    insertDocumentTaskLineBelow,
     toggleCurrentLineStartEnd,
     openFilter,
     viewOnly,
