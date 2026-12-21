@@ -6,6 +6,7 @@ import {
   formatWorkForecast,
   isCompletedTaskLine,
   isStartedTaskLine,
+  nextRecurringDate,
   normalizeDocumentText,
   parseEstimateMinutes,
   shiftTaskDateLine,
@@ -302,5 +303,31 @@ describe('toggleTaskStartEndLineWithNext', () => {
     const result = toggleTaskStartEndLineWithNext(`09:10       2026/06/25 ${THU} task rep:1 days:15`, '10:20')
 
     expect(result.nextLine).toContain('2026/07/15')
+  })
+
+  it('uses the preview date when generating a task with month and day lists', () => {
+    const line = '09:10       2026/01/03 土 task rep:1 months:3,1 days:3,1'
+    expect(nextRecurringDate(line)).toEqual({ year: 2026, month: 3, day: 1 })
+    expect(toggleTaskStartEndLineWithNext(line, '10:20').nextLine)
+      .toContain('2026/03/01 日 task rep:1 months:3,1 days:3,1')
+  })
+})
+
+describe('nextRecurringDate', () => {
+  it.each([
+    ['2026/06/30 task rep:1 days:1', { year: 2026, month: 7, day: 1 }],
+    ['2026/01/01 task rep:1 months:1 days:1,3', { year: 2026, month: 1, day: 3 }],
+    ['2026/01/03 task rep:1 months:1 days:1,3', { year: 2027, month: 1, day: 1 }],
+    ['2026/11/01 task rep:1 months:11 days:1', { year: 2027, month: 11, day: 1 }],
+    ['2026/12/31 task rep:2 months:1', { year: 2027, month: 1, day: 2 }],
+    ['2026/12/31 task rep:1 months:2 days:月火', { year: 2027, month: 2, day: 1 }],
+    ['2028/01/31 task rep:1 months:2 days:30,31', { year: 2028, month: 2, day: 29 }],
+    ['2026/01/31 task rep:1 months:2 days:31', { year: 2026, month: 2, day: 28 }],
+  ])('finds the first allowed recurrence for %s', (line, expected) => {
+    expect(nextRecurringDate(line)).toEqual(expected)
+  })
+
+  it('requires a rep interval even when months and days are present', () => {
+    expect(nextRecurringDate('2026/01/03 task months:1,3 days:1,3')).toBeUndefined()
   })
 })
