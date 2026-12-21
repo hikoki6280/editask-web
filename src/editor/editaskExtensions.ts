@@ -9,6 +9,7 @@ import {
   nextRecurringDate,
   parseEstimateMinutes,
   parseTaskLine,
+  taskAttributePattern,
   taskDisplaySection,
 } from '../domain/editaskText'
 import { findHttpUrls } from '../domain/httpUrls'
@@ -50,7 +51,6 @@ class RepPreviewWidget extends WidgetType {
   }
 }
 
-const tokenRe = /\b(?<key>rep|days|hold|m|ref|r|overdue):(?<val>\S+)/g
 const dateLineRe =
   /^\s*(?:(?:\d{2}:\d{2}|-)(?:\s+(?:\d{2}:\d{2}|-))?\s+)?\d{4}\/\d{2}\/\d{2}(?:\s+(?<dow>[月火水木金土日]))?/
 
@@ -211,9 +211,9 @@ function addInlineDecorations(
   }
 
   const refUrlRanges: Array<{ from: number; to: number }> = []
-  for (const match of lineText.matchAll(tokenRe)) {
-    const key = match.groups?.key ?? ''
-    const val = match.groups?.val ?? ''
+  for (const match of lineText.matchAll(taskAttributePattern)) {
+    const key = match.groups?.estimate ?? match.groups?.key ?? ''
+    const val = match.groups?.estimateValue ?? match.groups?.val ?? ''
     const from = match.index ?? 0
     const to = from + match[0].length
     if (

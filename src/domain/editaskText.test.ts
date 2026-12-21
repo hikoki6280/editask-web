@@ -95,7 +95,7 @@ describe('summarizeTodayTasks', () => {
       { year: 2026, month: 6, day: 26 },
     )
 
-    expect(summary).toEqual({ remaining: 1, completed: 1, estimatedMinutes: 0 })
+    expect(summary).toEqual({ remaining: 1, completed: 1, estimatedMinutes: 5 })
   })
 
   it('sums valid m estimates for today remaining tasks', () => {
@@ -106,6 +106,10 @@ describe('summarizeTodayTasks', () => {
         '            2026/06/26 task m:2h10m',
         '            2026/06/26 task m:70m',
         '            2026/06/26 task m:1h70m',
+        '            2026/06/26 task m:30',
+        '            2026/06/26 task m : 30',
+        '            2026/06/26 task m:0',
+        '            2026/06/26 task m: overdue:2',
         '            2026/06/26 task m:abc',
         '09:10 10:20 2026/06/26 done m:10m',
         '            2026/06/27 future m:10m',
@@ -116,7 +120,7 @@ describe('summarizeTodayTasks', () => {
       { year: 2026, month: 6, day: 26 },
     )
 
-    expect(summary.estimatedMinutes).toBe(10 + 120 + 130 + 70 + 130)
+    expect(summary.estimatedMinutes).toBe(10 + 120 + 130 + 70 + 130 + 30 + 30)
   })
 })
 
@@ -171,6 +175,15 @@ describe('collectFileRefs', () => {
 })
 
 describe('aggregateTaskLines', () => {
+  it('sorts overdue tasks by their actual day count across sources', () => {
+    const tasks = aggregateTaskLines([
+      { name: 'a', content: `2026/06/26 ${FRI} alpha overdue:3` },
+      { name: 'b', content: `2026/06/26 ${FRI} beta overdue:10` },
+    ], { year: 2026, month: 6, day: 26 })
+
+    expect(tasks.map(({ source }) => source)).toEqual(['b', 'a'])
+  })
+
   it('sorts today\'s done tasks, todos, then older done tasks and preserves their source', () => {
     const tasks = aggregateTaskLines([
       { name: 'home/b', content: `            2026/06/27 ${SAT} later` },
@@ -214,18 +227,22 @@ describe('formatWorkForecast', () => {
 })
 
 describe('normalizeDocumentText', () => {
-  it('promotes overdue todos, records their age, and prioritizes critical ones', () => {
+  it('promotes overdue todos and sorts them by descending overdue days', () => {
     const normalized = normalizeDocumentText(
       [
         `            2026/06/25 ${THU} yellow`,
         `            2026/06/23 ${TUE} red`,
+        `            2026/06/26 ${FRI} z overdue:10`,
+        `            2026/06/26 ${FRI} z m: overdue:2`,
         `            2026/06/26 ${FRI} normal`,
       ].join('\n'),
       { year: 2026, month: 6, day: 26 },
     )
 
     expect(normalized.split('\n')).toEqual([
+      `            2026/06/26 ${FRI} z overdue:10`,
       `            2026/06/26 ${FRI} red overdue:3`,
+      `            2026/06/26 ${FRI} z m: overdue:2`,
       `            2026/06/26 ${FRI} yellow overdue:1`,
       `            2026/06/26 ${FRI} normal`,
     ])
