@@ -69,12 +69,6 @@ type FileDisplay = 'all' | 'refs'
 type FileContextMenu = { file: EditaskFileIndex; x: number; y: number }
 type ViewCursorTarget = { source: string; sourceLineNumber: number; column: number; id?: string }
 type ViewTask = SourcedTaskLine & { id: string }
-type ViewClipboardTask = Pick<ViewTask, 'line' | 'source'>
-type LineClipboard =
-  | { kind: 'text' }
-  | { kind: 'documentLine'; lines: string[]; hasMarker: boolean }
-  | { kind: 'viewTask'; tasks: ViewClipboardTask[]; hasMarker: boolean }
-  | null
 type RenderVirtualTasksOptions = {
   cursorTarget?: ViewCursorTarget
   refreshFilter?: boolean
@@ -82,7 +76,7 @@ type RenderVirtualTasksOptions = {
 }
 
 const virtualDocumentChange = Annotation.define<boolean>()
-const LINE_CLIPBOARD_MIME = 'web application/x-editask-line'
+const LINE_CLIPBOARD_MIME = 'application/x-editask-line'
 
 type FileTreeNode = {
   label: string
@@ -225,35 +219,29 @@ const filterHighlightTheme = EditorView.baseTheme({
   '.cm-editask-filter-match': { backgroundColor: '#ffe88a' },
 })
 
-function lineClipboardText(clipboard: LineClipboard): string | undefined {
-  if (!clipboard || clipboard.kind === 'text') return undefined
-  return clipboard.kind === 'viewTask'
-    ? clipboard.tasks.map((task) => task.line).join('\n')
-    : clipboard.lines.join('\n')
-}
-
 function weekdayForDate(date: DateOnly): Exclude<Task['dow'], undefined> {
   const dayIndex = (Math.floor(Date.UTC(date.year, date.month - 1, date.day) / 86400000) + 4) % 7
   return ['日', '月', '火', '水', '木', '金', '土'][dayIndex] as Exclude<Task['dow'], undefined>
 }
 
-async function writeLineClipboard(text: string): Promise<boolean> {
-  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-    try {
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          'text/plain': new Blob([text], { type: 'text/plain' }),
-          [LINE_CLIPBOARD_MIME]: new Blob(['1'], { type: LINE_CLIPBOARD_MIME }),
-        }),
-      ])
-      return true
-    } catch {
-      // Fall back to plain text in browsers that do not permit web custom
-      // clipboard formats.
-    }
+function newTaskPrefix(date: DateOnly, dow: Task['dow'], filterQuery: string, followingText = ''): string {
+  const prefix = `${formatTaskLine({ date, dow, desc: '', attrs: {} })} `
+  if (!filterQuery || `${prefix}${followingText}`.includes(filterQuery)) return prefix
+  return `${prefix}${filterQuery} `
+}
+
+function writeLineClipboard(data: DataTransfer, lines: string[], sources: string[] = []) {
+  data.setData('text/plain', lines.join('\n'))
+  data.setData(LINE_CLIPBOARD_MIME, JSON.stringify(sources))
+}
+
+function readLineClipboardSources(data: DataTransfer): string[] {
+  try {
+    const sources: unknown = JSON.parse(data.getData(LINE_CLIPBOARD_MIME))
+    return Array.isArray(sources) && sources.every((source) => typeof source === 'string') ? sources : []
+  } catch {
+    return []
   }
-  await navigator.clipboard?.writeText(text)
-  return false
 }
 
 function summarizeViewFiles(files: Iterable<EditaskFile>) {
@@ -470,7 +458,6 @@ function EditorApp() {
   const viewFilesRef = useRef(new Map<string, EditaskFile>())
   const viewBaseFilesRef = useRef(new Map<string, EditaskFile>())
   const nextViewTaskIdRef = useRef(0)
-  const lineClipboardRef = useRef<LineClipboard>(null)
   const fileIndexRequestedForUserRef = useRef<string | null>(null)
   const [viewSpec] = useState(viewSpecFromHash)
   const viewOnly = viewSpec !== undefined
@@ -1114,48 +1101,13 @@ function EditorApp() {
       .filter((task): task is ViewTask => Boolean(task))
   }, [])
 
-  const copyViewTasks = useCallback((view: EditorView) => {
-    const tasks = selectedViewTasks(view)
-    if (tasks.length === 0) return true
-    const copiedTasks = tasks.map(({ line, source }) => ({ line, source }))
-    const clipboard: LineClipboard = { kind: 'viewTask', tasks: copiedTasks, hasMarker: false }
-    lineClipboardRef.current = clipboard
-    const text = tasks.map((task) => task.line).join('\n')
-    void writeLineClipboard(text)
-      .then((hasMarker) => {
-        if (lineClipboardRef.current === clipboard && clipboard.kind === 'viewTask') {
-          clipboard.hasMarker = hasMarker
-        }
-      })
-      .catch(() => undefined)
-    return true
-  }, [selectedViewTasks])
-
-  const copyDocumentLine = useCallback((view: EditorView) => {
-    const line = view.state.doc.lineAt(view.state.selection.main.head).text
-    const clipboard: LineClipboard = { kind: 'documentLine', lines: [line], hasMarker: false }
-    lineClipboardRef.current = clipboard
-    void writeLineClipboard(line)
-      .then((hasMarker) => {
-        if (lineClipboardRef.current === clipboard && clipboard.kind === 'documentLine') {
-          clipboard.hasMarker = hasMarker
-        }
-      })
-      .catch(() => undefined)
-    return true
-  }, [])
-
-  const pasteDocumentLines = useCallback((view: EditorView) => {
-    const clipboard = lineClipboardRef.current
-    if (!clipboard || clipboard.kind === 'text') return false
-    const lines = clipboard.kind === 'viewTask' ? clipboard.tasks.map((task) => task.line) : clipboard.lines
-    if (lines.length === 0) return false
-
+  const pasteDocumentLines = useCallback((view: EditorView, text: string) => {
     const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
-    const insert = `\n${lines.join('\n')}`
+    const insert = `\n${text}`
     view.dispatch({
       changes: { from: currentLine.to, to: currentLine.to, insert },
       selection: { anchor: currentLine.to + insert.length },
+      userEvent: 'input.paste',
       scrollIntoView: true,
     })
     return true
@@ -1212,33 +1164,30 @@ function EditorApp() {
     return true
   }, [renderVirtualTasks, selectedViewTasks])
 
-  const pasteViewTasks = useCallback((view: EditorView) => {
-    const clipboard = lineClipboardRef.current
-    if (!clipboard || clipboard.kind !== 'viewTask') return false
-    const copiedTasks = clipboard.tasks
-    if (copiedTasks.length === 0) return false
-
+  const pasteViewTasks = useCallback((view: EditorView, lines: string[], sources: string[]) => {
     const files = new Map(viewFilesRef.current)
+    const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
+    const currentTask = visibleViewTasksRef.current[currentLine.number - 1]
+    const fallbackSource = currentTask?.source ?? viewTasksRef.current[0]?.source
     const pastedTasks: ViewTask[] = []
-    for (const copied of copiedTasks) {
-      const source = files.get(copied.source)
+    for (const [index, line] of lines.entries()) {
+      const copiedSource = sources.length === lines.length ? files.get(sources[index]) : undefined
+      const source = copiedSource ?? (fallbackSource ? files.get(fallbackSource) : undefined)
       if (!source) continue
       const sourceLineNumber = source.content.split(/\r\n|\n|\r/).length + 1
-      files.set(copied.source, {
+      files.set(source.name, {
         ...source,
-        content: insertSourceTaskLine(source.content, Number.MAX_SAFE_INTEGER, copied.line, false),
+        content: insertSourceTaskLine(source.content, Number.MAX_SAFE_INTEGER, line, false),
       })
       pastedTasks.push({
         id: `view-task-${nextViewTaskIdRef.current++}`,
-        line: copied.line,
-        source: copied.source,
+        line,
+        source: source.name,
         sourceLineNumber,
       })
     }
-    if (pastedTasks.length === 0) return true
+    if (pastedTasks.length === 0) return false
 
-    const currentLine = view.state.doc.lineAt(view.state.selection.main.head)
-    const currentTask = visibleViewTasksRef.current[currentLine.number - 1]
     const tasks = [...viewTasksRef.current]
     const currentFullIndex = currentTask ? tasks.findIndex((task) => task.id === currentTask.id) : tasks.length - 1
     tasks.splice(currentFullIndex + 1, 0, ...pastedTasks)
@@ -1387,29 +1336,25 @@ function EditorApp() {
     return true
   }, [renderVirtualTasks])
 
-  const insertViewTask = useCallback((view: EditorView) => {
+  const insertViewTask = useCallback((view: EditorView, below = false) => {
     if (view.state.selection.ranges.some((range) => !range.empty)) return true
 
     const cursor = view.state.selection.main.head
     const currentLine = view.state.doc.lineAt(cursor)
     const currentIndex = currentLine.number - 1
-    const currentTask = visibleViewTasksRef.current[currentIndex]
+    const visibleTask = visibleViewTasksRef.current[currentIndex]
+    const firstUnfilteredTask = filterActiveRef.current ? viewTasksRef.current[0] : undefined
+    const currentTask = visibleTask ?? firstUnfilteredTask
     if (!currentTask) return true
-    const insertBeforeCurrent = cursor === currentLine.from
+    const insertBeforeCurrent = !visibleTask || (!below && cursor === currentLine.from)
     // A new row normally belongs to the row directly above it. At the very
     // top there is no such row, so use the row immediately below instead.
     const referenceIndex = insertBeforeCurrent && currentIndex > 0 ? currentIndex - 1 : currentIndex
-    const referenceTask = visibleViewTasksRef.current[referenceIndex]
-    if (!referenceTask) return true
+    const referenceTask = visibleViewTasksRef.current[referenceIndex] ?? currentTask
 
     const parsed = parseTaskLine(referenceTask.line)
     if (parsed.raw !== undefined || !parsed.date) return true
-    const line = `${formatTaskLine({
-      date: parsed.date,
-      dow: parsed.dow,
-      desc: '',
-      attrs: {},
-    })} `
+    const line = newTaskPrefix(parsed.date, parsed.dow, filterQueryRef.current)
     const source = viewFilesRef.current.get(referenceTask.source)
     if (!source) return true
 
@@ -1479,10 +1424,10 @@ function EditorApp() {
         : currentLine
     const referenceTask = parseTaskLine(referenceLine.text)
     const date = referenceTask.raw === undefined && referenceTask.date ? referenceTask.date : todayJst()
-    const prefix = `${formatTaskLine({ date, dow: weekdayForDate(date), desc: '', attrs: {} })} `
-
     const insertAtBeginning = cursor === currentLine.from
-    const insert = insertAtBeginning ? `${prefix}\n` : `\n${prefix}`
+    const followingText = insertAtBeginning ? '' : currentLine.text.slice(cursor - currentLine.from)
+    const prefix = newTaskPrefix(date, weekdayForDate(date), filterQueryRef.current, followingText)
+    const insert = view.state.doc.length === 0 ? prefix : insertAtBeginning ? `${prefix}\n` : `\n${prefix}`
     view.dispatch({
       changes: { from: cursor, to: cursor, insert },
       selection: { anchor: cursor + (insertAtBeginning ? prefix.length : insert.length) },
@@ -1506,8 +1451,8 @@ function EditorApp() {
     }
     const currentTask = parseTaskLine(currentLine.text)
     const date = currentTask.raw === undefined && currentTask.date ? currentTask.date : todayJst()
-    const prefix = `${formatTaskLine({ date, dow: weekdayForDate(date), desc: '', attrs: {} })} `
-    const insert = `\n${prefix}`
+    const prefix = newTaskPrefix(date, weekdayForDate(date), filterQueryRef.current)
+    const insert = view.state.doc.length === 0 ? prefix : `\n${prefix}`
     view.dispatch({
       changes: { from: currentLine.to, to: currentLine.to, insert },
       selection: { anchor: currentLine.to + insert.length },
@@ -2015,7 +1960,7 @@ function EditorApp() {
             },
             {
               key: 'Ctrl-Enter',
-              run: (view) => (viewOnly ? insertViewTask(view) : insertDocumentTaskLineBelow(view)),
+              run: (view) => (viewOnly ? insertViewTask(view, true) : insertDocumentTaskLineBelow(view)),
               preventDefault: true,
             },
             {
@@ -2104,25 +2049,6 @@ function EditorApp() {
           },
           keydown(event, view) {
             const hasTextSelection = view.state.selection.ranges.some((range) => !range.empty)
-            const modifierPressed = event.ctrlKey || event.metaKey
-            const key = event.key.toLowerCase()
-            if (modifierPressed && key === 'c') {
-              if (hasTextSelection) {
-                lineClipboardRef.current = { kind: 'text' }
-                return false
-              }
-              event.preventDefault()
-              return viewOnlyRef.current ? copyViewTasks(view) : copyDocumentLine(view)
-            }
-            if (modifierPressed && key === 'x') {
-              if (hasTextSelection || !viewOnlyRef.current) {
-                if (hasTextSelection) lineClipboardRef.current = { kind: 'text' }
-                return false
-              }
-              event.preventDefault()
-              copyViewTasks(view)
-              return deleteViewTasks(view)
-            }
             // A selection in an Execution view can cross source files, so a
             // native deletion would be rejected by the virtual-document
             // transaction guard. Treat Backspace/Delete as a cut without
@@ -2149,54 +2075,55 @@ function EditorApp() {
             return false
           },
           copy(event, view) {
-            if (!view.state.selection.ranges.some((range) => !range.empty)) return false
-            const selection = view.state.selection.main
-            // Selection copying must take precedence over our no-selection
-            // "copy whole line" shortcut.  Recording it here also covers
-            // browser and CodeMirror copy paths that do not reach keydown.
-            event.clipboardData?.setData('text/plain', view.state.sliceDoc(selection.from, selection.to))
+            const data = event.clipboardData
+            if (!data || view.state.selection.ranges.some((range) => !range.empty)) return false
+            if (viewOnlyRef.current) {
+              const tasks = selectedViewTasks(view)
+              if (tasks.length === 0) return false
+              writeLineClipboard(data, tasks.map((task) => task.line), tasks.map((task) => task.source))
+            } else {
+              const line = view.state.doc.lineAt(view.state.selection.main.head)
+              writeLineClipboard(data, [line.text])
+            }
             event.preventDefault()
-            lineClipboardRef.current = { kind: 'text' }
             return true
           },
           paste(event, view) {
-            const text = event.clipboardData?.getData('text/plain')
-            if (text === undefined) return false
-
-            const clipboard = lineClipboardRef.current
-            const isCurrentLineCopy =
+            const data = event.clipboardData
+            if (!data) return false
+            const isLinePaste =
               !view.state.selection.ranges.some((range) => !range.empty) &&
-              clipboard !== null &&
-              clipboard.kind !== 'text' &&
-              (!clipboard.hasMarker || event.clipboardData?.types.includes(LINE_CLIPBOARD_MIME)) &&
-              text === lineClipboardText(clipboard)
-
-            // Use the actual contents carried by this paste event. A normal
-            // copy made after a line copy (including in another app) replaces
-            // the system clipboard, so it must take precedence.
-            if (isCurrentLineCopy) {
-              const pasted = viewOnlyRef.current ? pasteViewTasks(view) : pasteDocumentLines(view)
+              data.types.includes(LINE_CLIPBOARD_MIME)
+            const text = data.getData('text/plain').replace(/\r\n?/g, '\n')
+            if (isLinePaste) {
+              const pasted = viewOnlyRef.current
+                ? pasteViewTasks(view, text.split('\n'), readLineClipboardSources(data))
+                : pasteDocumentLines(view, text)
               if (!pasted) return false
               event.preventDefault()
               return true
             }
 
-            lineClipboardRef.current = { kind: 'text' }
             // In an Execution view each displayed row can belong to a
             // different file, so route ordinary text pastes through the
             // source mapping rather than letting the native edit be rejected.
-            if (!viewOnlyRef.current) return false
+            if (!viewOnlyRef.current || !data.types.includes('text/plain')) return false
             event.preventDefault()
             return replaceViewTextRange(view, text)
           },
           cut(event, view) {
-            if (!viewOnlyRef.current || !view.state.selection.ranges.some((range) => !range.empty)) {
-              return false
+            const data = event.clipboardData
+            if (!viewOnlyRef.current || !data) return false
+            if (view.state.selection.ranges.every((range) => range.empty)) {
+              const tasks = selectedViewTasks(view)
+              if (tasks.length === 0) return false
+              writeLineClipboard(data, tasks.map((task) => task.line), tasks.map((task) => task.source))
+              event.preventDefault()
+              return deleteViewTasks(view)
             }
             const selection = view.state.selection.main
-            event.clipboardData?.setData('text/plain', view.state.sliceDoc(selection.from, selection.to))
+            data.setData('text/plain', view.state.sliceDoc(selection.from, selection.to))
             event.preventDefault()
-            lineClipboardRef.current = { kind: 'text' }
             return replaceViewTextRange(view, '')
           },
         }),
@@ -2209,8 +2136,6 @@ function EditorApp() {
     }
   }, [
     closeFilter,
-    copyDocumentLine,
-    copyViewTasks,
     deleteViewTasks,
     pasteDocumentLines,
     pasteViewTasks,
@@ -2219,6 +2144,7 @@ function EditorApp() {
     openRef,
     openReference,
     saveCurrentFile,
+    selectedViewTasks,
     shiftSelectedTaskDates,
     syncVirtualTaskEdits,
     insertViewTask,

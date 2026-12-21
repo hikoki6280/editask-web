@@ -46,7 +46,8 @@ export type SourcedTaskLine = {
 
 const LINE_RE =
   /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{2}\/\d{2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
-const TOKEN_RE = /\b(?<key>rep|days|hold|m|ref|r|overdue):(?<val>\S+)/g
+export const taskAttributePattern =
+  /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<key>rep|days|hold|ref|r|overdue):(?<val>\S+))/g
 const POSITIVE_PRODUCT_RE = /^\d+(?:\*\d+)*$/
 const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{2})\/(?<d>\d{2})(?<off>[+-]\d+)/g
 const SHORT_N_RE = /^\s*n(?<off>[+-]\d+)?\s+(?<desc>.+)$/
@@ -120,13 +121,18 @@ function parseDow(value: string): Weekday | undefined {
 }
 
 export function parseEstimateMinutes(value: string): number | undefined {
+  if (/^\d+$/.test(value)) {
+    const minutes = Number(value)
+    return Number.isSafeInteger(minutes) ? minutes : undefined
+  }
+
   const match = /^(?:(?<hours>\d+)h)?(?:(?<minutes>\d+)m)?$/.exec(value)
   if (!match?.groups || (!match.groups.hours && !match.groups.minutes)) return undefined
 
   const hours = match.groups.hours ? Number(match.groups.hours) : 0
   const minutes = match.groups.minutes ? Number(match.groups.minutes) : 0
-  if (!Number.isSafeInteger(hours) || !Number.isSafeInteger(minutes)) return undefined
-  return hours * 60 + minutes
+  const total = hours * 60 + minutes
+  return Number.isSafeInteger(total) ? total : undefined
 }
 
 export function formatEstimateMinutes(minutes: number): string {
@@ -156,9 +162,9 @@ export function formatWorkForecast(estimatedMinutes: number, now = new Date()): 
 
 function parseAttrs(text: string): TaskAttrs {
   const attrs: TaskAttrs = {}
-  for (const match of text.matchAll(TOKEN_RE)) {
-    const key = match.groups?.key
-    const val = match.groups?.val ?? ''
+  for (const match of text.matchAll(taskAttributePattern)) {
+    const key = match.groups?.estimate ?? match.groups?.key
+    const val = match.groups?.estimateValue ?? match.groups?.val ?? ''
 
     if (key === 'rep') {
       const rep = parsePositiveProduct(val)
@@ -353,11 +359,8 @@ function withOverdue(task: Task, overdue: number | undefined): Task {
   return { ...task, desc: nextDesc, attrs: { ...task.attrs, overdue } }
 }
 
-function overduePriority(task: Task): number {
-  if (task.raw !== undefined || task.end) return 2
-  if ((task.attrs.overdue ?? 0) >= 3) return 0
-  if ((task.attrs.overdue ?? 0) >= 1) return 1
-  return 2
+function compareOverdue(a: Task, b: Task): number {
+  return (b.attrs.overdue ?? 0) - (a.attrs.overdue ?? 0)
 }
 
 function sortTasks(tasks: Task[], today = todayJst()): Task[] {
@@ -402,7 +405,7 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
       if (innerA !== innerB) return innerA - innerB
 
       if (sectionA === 0 && !a.task.end && !b.task.end) {
-        const overdueCompare = overduePriority(a.task) - overduePriority(b.task)
+        const overdueCompare = compareOverdue(a.task, b.task)
         if (overdueCompare !== 0) return overdueCompare
       }
 
@@ -575,7 +578,8 @@ export function summarizeTodayTasks(text: string, today = todayJst()): TodayTask
         if (!separator) completed += 1
       } else {
         if (!separator) remaining += 1
-        estimatedMinutes += task.attrs.estimateMinutes ?? 0
+        const defaultMinutes = !separator && !('estimateMinutes' in task.attrs) ? 5 : 0
+        estimatedMinutes += task.attrs.estimateMinutes ?? defaultMinutes
       }
     }
   }
@@ -639,7 +643,7 @@ export function aggregateTaskLines(
       const sectionCompare = section(a.task) - section(b.task)
       if (sectionCompare !== 0) return sectionCompare
       if (!a.task.end && !b.task.end) {
-        const overdueCompare = overduePriority(a.task) - overduePriority(b.task)
+        const overdueCompare = compareOverdue(a.task, b.task)
         if (overdueCompare !== 0) return overdueCompare
       }
       const dateCompare = compareDate(a.task.date!, b.task.date!)
