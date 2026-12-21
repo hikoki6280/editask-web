@@ -58,6 +58,14 @@ describe('isStartedTaskLine', () => {
 })
 
 describe('shiftTaskDateLine', () => {
+  it('moves an unpadded date before the document has been saved', () => {
+    const today = { year: 2027, month: 1, day: 1 }
+    expect(shiftTaskDateLine('09:10       2027/1/3 task m:30', 1, today)).toEqual({
+      line: '09:10       2027/01/04 月 task m:30',
+      changed: true,
+    })
+  })
+
   it('moves a task date and updates the weekday', () => {
     const result = shiftTaskDateLine(`            2026/06/25 ${THU} task`, 1, {
       year: 2026,
@@ -228,6 +236,22 @@ describe('formatWorkForecast', () => {
 })
 
 describe('normalizeDocumentText', () => {
+  it('pads dates and updates weekdays while preserving task text and attributes', () => {
+    const today = { year: 2027, month: 1, day: 1 }
+    const input = ['2027/1/23 task A', '09:10       2027/01/3 火 task B r:work', '2027/1/3+1 task C'].join('\n')
+    expect(normalizeDocumentText(input, today).split('\n')).toEqual([
+      '09:10       2027/01/03 日 task B r:work',
+      '            2027/01/04 月 task C',
+      '            2027/01/23 土 task A',
+    ])
+  })
+
+  it('preserves invalid dates and dates written inside memo blocks', () => {
+    const today = { year: 2027, month: 1, day: 1 }
+    const input = '2027/01/03 日 task\n2027/2/30 invalid\n"""\n2027/1/3 memo\n"""'
+    expect(normalizeDocumentText(input, today)).toBe(`            ${input}`)
+  })
+
   it('promotes overdue todos and sorts them by descending overdue days', () => {
     const normalized = normalizeDocumentText(
       [

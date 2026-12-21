@@ -464,6 +464,7 @@ function EditorApp() {
   const viewOnlyRef = useRef(viewOnly)
   const [fileName, setFileName] = useState(fileNameFromHash)
   const [filterOpen, setFilterOpen] = useState(false)
+  const [filterInput, setFilterInput] = useState('')
   const [filterActive, setFilterActive] = useState(false)
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [conflictModalOpen, setConflictModalOpen] = useState(false)
@@ -1006,15 +1007,18 @@ function EditorApp() {
     editorView.current?.focus()
   }, [applyFilter])
 
-  const openFilter = useCallback(() => {
+  const openFilter = useCallback((query = '') => {
     const view = editorView.current
     if (!view) return false
     closeSearchPanel(view)
     filterComposingRef.current = false
     filterOpenRef.current = true
+    setFilterInput(query)
     setFilterOpen(true)
+    applyFilter(query)
+    filterInputRef.current?.focus()
     return true
-  }, [])
+  }, [applyFilter])
 
   const toggleFilter = useCallback(() => {
     if (filterOpenRef.current) {
@@ -1048,7 +1052,14 @@ function EditorApp() {
       const key = event.key.toLowerCase()
       if (event.shiftKey && key === 'f') {
         event.preventDefault()
-        if (!event.repeat) toggleFilter()
+        if (event.repeat) return
+        const view = editorView.current
+        const selection = view?.state.selection.main
+        const query = view?.hasFocus && selection && !selection.empty
+          ? firstNonEmptyLine(view.state.sliceDoc(selection.from, selection.to))?.trim()
+          : undefined
+        if (query) openFilter(query)
+        else toggleFilter()
       } else if (!event.shiftKey && event.target === filterInputRef.current && (key === 'f' || key === 'h')) {
         const view = editorView.current
         if (!view) return
@@ -1059,7 +1070,7 @@ function EditorApp() {
     }
     window.addEventListener('keydown', handleFilterShortcut)
     return () => window.removeEventListener('keydown', handleFilterShortcut)
-  }, [openFind, openReplace, toggleFilter])
+  }, [openFilter, openFind, openReplace, toggleFilter])
 
   useEffect(() => {
     const handleGlobalSidebarShortcut = (event: KeyboardEvent) => {
@@ -2440,7 +2451,6 @@ function EditorApp() {
           )}
         </div>
         <div className="session-controls">
-          <span className="user-label">{user?.displayName ?? user?.email}</span>
           <button type="button" onClick={doneCurrentLine}>
             Done
           </button>
@@ -2457,6 +2467,9 @@ function EditorApp() {
             </button>
             {sessionMenuOpen && (
               <div id="session-overflow-menu" className="session-overflow-menu" role="menu">
+                {(user?.displayName || user?.email) && (
+                  <div className="session-account">ログイン中: {user.displayName || user.email}</div>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -2531,8 +2544,11 @@ function EditorApp() {
             id="filter-input"
             ref={filterInputRef}
             placeholder="指定した文字を含む行を表示"
+            value={filterInput}
             onChange={(event) => {
-              if (!filterComposingRef.current) applyFilter(event.currentTarget.value)
+              const value = event.currentTarget.value
+              setFilterInput(value)
+              if (!filterComposingRef.current) applyFilter(value)
             }}
             onCompositionStart={() => { filterComposingRef.current = true }}
             onCompositionEnd={(event) => {
