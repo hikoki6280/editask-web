@@ -46,11 +46,11 @@ export type SourcedTaskLine = {
 }
 
 const LINE_RE =
-  /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{2}\/\d{2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
+  /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{1,2}\/\d{1,2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
 export const taskAttributePattern =
   /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<key>rep|days|months|hold|ref|r|overdue):(?<val>\S+))/g
 const POSITIVE_PRODUCT_RE = /^\d+(?:\*\d+)*$/
-const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{2})\/(?<d>\d{2})(?<off>[+-]\d+)/g
+const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{1,2})\/(?<d>\d{1,2})(?<off>[+-]\d+)/g
 const SHORT_N_RE = /^\s*n(?<off>[+-]\d+)?\s+(?<desc>.+)$/
 const SHORT_MMDD_RE = /^\s*(?<m>\d{1,2})\/(?<d>\d{1,2})(?:\s+(?<desc>.*))?$/
 
@@ -226,11 +226,11 @@ function parsePositiveProduct(value: string): number | undefined {
 
 export function parseTaskLine(line: string): Task {
   const match = LINE_RE.exec(line)
-  if (!match?.groups) {
+  const date = match?.groups ? parseDate(match.groups.date) : undefined
+  if (!match?.groups || !date) {
     return { desc: line.trim(), attrs: {}, raw: line.replace(/\r?\n$/, '') }
   }
 
-  const date = parseDate(match.groups.date ?? '')
   const start = match.groups.start && match.groups.start !== '-' ? match.groups.start : undefined
   const end = match.groups.end && match.groups.end !== '-' ? match.groups.end : undefined
   const desc = match.groups.rest ?? ''
@@ -340,7 +340,7 @@ function normalizeToTasks(text: string, today = todayJst()): Task[] {
         out.push(line)
         continue
       }
-      if (lastDate && stripped) {
+      if (lastDate && stripped && !LINE_RE.test(line)) {
         line = formatTaskLine({ date: lastDate, dow: deriveDow(lastDate), desc: stripped, attrs: {} })
       }
     }

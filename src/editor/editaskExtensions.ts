@@ -54,7 +54,7 @@ class RepPreviewWidget extends WidgetType {
 }
 
 const dateLineRe =
-  /^\s*(?:(?:\d{2}:\d{2}|-)(?:\s+(?:\d{2}:\d{2}|-))?\s+)?\d{4}\/\d{2}\/\d{2}(?:\s+(?<dow>[月火水木金土日]))?/
+  /^\s*(?:(?:\d{2}:\d{2}|-)(?:\s+(?:\d{2}:\d{2}|-))?\s+)?\d{4}\/\d{1,2}\/\d{1,2}(?=\s|$)(?:\s+(?<dow>[月火水木金土日]))?/
 
 type InlineDecoration = { from: number; to: number; decoration: Decoration }
 
