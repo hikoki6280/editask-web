@@ -8,7 +8,8 @@ type Weekday = '月' | '火' | '水' | '木' | '金' | '土' | '日'
 export type TaskAttrs = {
   rep?: number
   days?: Set<Weekday>
-  daysMonthday?: number
+  monthDays?: number[]
+  months?: number[]
   hold?: number
   holdDow?: Weekday
   ref?: string
@@ -47,7 +48,7 @@ export type SourcedTaskLine = {
 const LINE_RE =
   /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{2}\/\d{2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
 export const taskAttributePattern =
-  /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<key>rep|days|hold|ref|r|overdue):(?<val>\S+))/g
+  /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<key>rep|days|months|hold|ref|r|overdue):(?<val>\S+))/g
 const POSITIVE_PRODUCT_RE = /^\d+(?:\*\d+)*$/
 const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{2})\/(?<d>\d{2})(?<off>[+-]\d+)/g
 const SHORT_N_RE = /^\s*n(?<off>[+-]\d+)?\s+(?<desc>.+)$/
@@ -160,6 +161,22 @@ export function formatWorkForecast(estimatedMinutes: number, now = new Date()): 
   return `${dayLabel}${time} (残り${formatEstimateMinutes(estimatedMinutes)})`
 }
 
+export function parseRecurrenceNumberList(value: string, max: number): number[] | undefined {
+  if (!/^\d+(?:,\d+)*$/.test(value)) return undefined
+  const numbers = [...new Set(value.split(',').map(Number))]
+  return numbers.every((number) => number >= 1 && number <= max) ? numbers : undefined
+}
+
+export function parseRecurrenceWeekdays(value: string): Set<Weekday> | undefined {
+  const days = new Set<Weekday>()
+  for (const character of value) {
+    const day = parseDow(character)
+    if (!day) return undefined
+    days.add(day)
+  }
+  return days.size ? days : undefined
+}
+
 function parseAttrs(text: string): TaskAttrs {
   const attrs: TaskAttrs = {}
   for (const match of text.matchAll(taskAttributePattern)) {
@@ -170,19 +187,13 @@ function parseAttrs(text: string): TaskAttrs {
       const rep = parsePositiveProduct(val)
       if (rep !== undefined) attrs.rep = rep
     } else if (key === 'days') {
-      if (/^\d+$/.test(val)) {
-        const monthday = Number(val)
-        if (monthday >= 1) attrs.daysMonthday = monthday
-      } else {
-        const days = new Set<Weekday>()
-        let valid = true
-        for (const char of val) {
-          const dow = parseDow(char)
-          if (!dow) valid = false
-          else days.add(dow)
-        }
-        if (valid && days.size > 0) attrs.days = days
-      }
+      const monthDays = parseRecurrenceNumberList(val, 31)
+      const weekdays = parseRecurrenceWeekdays(val)
+      if (monthDays) attrs.monthDays = monthDays
+      if (weekdays) attrs.days = weekdays
+    } else if (key === 'months') {
+      const months = parseRecurrenceNumberList(val, 12)
+      if (months) attrs.months = months
     } else if (key === 'hold') {
       if (/^\d+$/.test(val)) {
         attrs.hold = Number(val)
@@ -475,30 +486,29 @@ function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate()
 }
 
-function nextMonthDate(base: DateOnly, monthday: number): DateOnly {
-  const nextMonth = base.month === 12 ? 1 : base.month + 1
-  const nextYear = base.month === 12 ? base.year + 1 : base.year
-  return {
-    year: nextYear,
-    month: nextMonth,
-    day: Math.min(monthday, daysInMonth(nextYear, nextMonth)),
-  }
-}
-
 function nextDateWithAttrs(base: DateOnly, attrs: TaskAttrs): DateOnly | undefined {
   if (!attrs.rep || attrs.rep < 1) return undefined
 
-  let nextDate = addDays(base, attrs.rep)
-  if (attrs.daysMonthday !== undefined) {
-    return nextMonthDate(nextDate, attrs.daysMonthday)
-  }
+  const earliest = addDays(base, attrs.rep)
+  if (!Number.isFinite(earliest.year) || earliest.year > 9999) return undefined
 
-  const days = attrs.days ?? new Set<Weekday>()
-  for (let i = 0; days.size > 0 && i < 14; i += 1) {
-    if (days.has(deriveDow(nextDate))) return nextDate
-    nextDate = addDays(nextDate, 1)
+  // Include the same month next year in case all of this month's candidates passed.
+  for (let offset = 0; offset <= 12; offset += 1) {
+    const monthIndex = earliest.month - 1 + offset
+    const month = monthIndex % 12 + 1
+    const year = earliest.year + Math.floor(monthIndex / 12)
+    if (year > 9999) return undefined
+    if (attrs.months && !attrs.months.includes(month)) continue
+
+    const firstDay = offset === 0 ? earliest.day : 1
+    const lastDay = daysInMonth(year, month)
+    const monthDays = attrs.monthDays?.map((day) => Math.min(day, lastDay))
+    for (let day = firstDay; day <= lastDay; day += 1) {
+      const date = { year, month, day }
+      if (monthDays ? monthDays.includes(day) : !attrs.days || attrs.days.has(deriveDow(date))) return date
+    }
   }
-  return nextDate
+  return undefined
 }
 
 export function nextRecurringDate(line: string): DateOnly | undefined {

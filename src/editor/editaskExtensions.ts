@@ -8,6 +8,8 @@ import {
   isUrlRef,
   nextRecurringDate,
   parseEstimateMinutes,
+  parseRecurrenceNumberList,
+  parseRecurrenceWeekdays,
   parseTaskLine,
   taskAttributePattern,
   taskDisplaySection,
@@ -217,7 +219,8 @@ function addInlineDecorations(
     const from = match.index ?? 0
     const to = from + match[0].length
     if (
-      (key === 'days' && !/^[月火水木金土日]+$|^\d+$/.test(val)) ||
+      (key === 'days' && !parseRecurrenceWeekdays(val) && !parseRecurrenceNumberList(val, 31)) ||
+      (key === 'months' && !parseRecurrenceNumberList(val, 12)) ||
       (key === 'hold' && !/^\d+$|^[月火水木金土日]$/.test(val)) ||
       (key === 'm' && parseEstimateMinutes(val) === undefined)
     ) {
