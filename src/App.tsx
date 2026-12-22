@@ -8,6 +8,8 @@ import { joinFilterParts, splitForFilter } from './domain/filter'
 import { classifyDocumentLines, isMemoDelimiter } from './domain/documentStructure'
 import { sameDocumentContent } from './domain/documentComparison'
 import { findHttpUrls } from './domain/httpUrls'
+import { isSeparatorLine } from './domain/separatorLine'
+import { appendMovedTasks, taskMoveRoutes, type PendingTaskMove } from './domain/taskMove'
 import {
   aggregateTaskLines,
   collectFileRefs,
@@ -35,6 +37,7 @@ import {
   listFileIndex,
   loadFile,
   loadViewFiles,
+  readExistingFile,
   renameFile,
   saveFile,
   saveFilesWithRevision,
@@ -43,6 +46,7 @@ import {
   type EditaskFileIndex,
 } from './firebase/fileRepository'
 import { useAuthUser } from './hooks/useAuthUser'
+import { ExportDialog } from './ExportDialog'
 import { matchesViewSelector, parseViewRef } from './domain/viewRef'
 
 type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error' | 'conflict'
@@ -450,6 +454,7 @@ function EditorApp() {
   const syncedContentRef = useRef<string | undefined>(undefined)
   const parkedTextRef = useRef('')
   const pendingRemoteFileRef = useRef<EditaskFile | null>(null)
+  const pendingMovesRef = useRef<PendingTaskMove[]>([])
   const sourceGutterCompartment = useRef(new Compartment())
   const readOnlyCompartment = useRef(new Compartment())
   const refHighlightCompartment = useRef(new Compartment())
@@ -484,7 +489,11 @@ function EditorApp() {
   const [quickSearchFocused, setQuickSearchFocused] = useState(false)
   const [quickSearchIndex, setQuickSearchIndex] = useState(0)
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false)
+  const [moveRoutes, setMoveRoutes] = useState<Map<string, string>>(() => new Map())
+  const [moveNotice, setMoveNotice] = useState('')
+  const [pendingMoveCount, setPendingMoveCount] = useState(0)
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false)
+  const [exportSource, setExportSource] = useState<{ text: string; filtered: boolean; fileName: string } | null>(null)
   const [fileContextMenu, setFileContextMenu] = useState<FileContextMenu | null>(null)
   const [fileSort, setFileSort] = useState<FileSort>(() =>
     window.localStorage.getItem('editask-file-sort') === 'name' ? 'name' : 'updated',
@@ -577,9 +586,59 @@ function EditorApp() {
   const updateFileSaveState = useCallback((content: string) => {
     const syncedContent = syncedContentRef.current
     setFileSaveState(
-      syncedContent !== undefined && sameDocumentContent(content, syncedContent) ? 'saved' : 'dirty',
+      pendingMovesRef.current.length === 0 && syncedContent !== undefined &&
+        sameDocumentContent(content, syncedContent) ? 'saved' : 'dirty',
     )
   }, [setFileSaveState])
+
+  const moveCurrentTask = useCallback((view: EditorView, key: string): boolean => {
+    if (viewOnlyRef.current) return false
+    const destination = taskMoveRoutes(currentEditorFullText()).get(key)
+    if (!destination) return false
+    if (saveStateRef.current === 'saving' || saveStateRef.current === 'conflict') {
+      setMoveNotice('保存または競合の解決が終わってから移動してください。')
+      return true
+    }
+    if (destination === fileNameRef.current) {
+      setMoveNotice('移動先に別のファイルを指定してください。')
+      return true
+    }
+    const { main } = view.state.selection
+    const line = view.state.doc.lineAt(main.head)
+    if (!line.text.trim() || isSeparatorLine(line.text) || isMemoLineAt(view, main.head)) {
+      setMoveNotice('移動するタスク行にカーソルを置いてください。')
+      return true
+    }
+
+    const from = line.to < view.state.doc.length || line.number === 1 ? line.from : line.from - 1
+    const to = Math.min(view.state.doc.length, line.to + 1)
+    pendingMovesRef.current = [...pendingMovesRef.current, { destination, line: line.text }]
+    setPendingMoveCount(pendingMovesRef.current.length)
+    view.dispatch({
+      changes: { from, to },
+      selection: { anchor: from },
+      scrollIntoView: true,
+      annotations: Transaction.addToHistory.of(false),
+    })
+    setMoveNotice(`「${destination}」への移動を保留しました。Ctrl+S で確定します。`)
+    return true
+  }, [currentEditorFullText])
+
+  const cancelTaskMoves = useCallback(() => {
+    const view = editorView.current
+    if (!view || saveStateRef.current === 'saving' || !pendingMovesRef.current.length) return
+    const restored = appendMovedTasks(currentEditorFullText(), pendingMovesRef.current.map((move) => move.line))
+    pendingMovesRef.current = []
+    setPendingMoveCount(0)
+    const { parkedText, visibleText } = splitForFilter(restored, filterQueryRef.current)
+    parkedTextRef.current = parkedText
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: visibleText },
+      annotations: Transaction.addToHistory.of(false),
+    })
+    setMoveNotice('保留中のタスクを移動元に戻しました。')
+    view.focus()
+  }, [currentEditorFullText])
 
   const displayedFiles = useMemo(
     () =>
@@ -681,7 +740,8 @@ function EditorApp() {
     const selected = fileContextMenu?.file
     const currentUser = userRef.current
     if (!selected || !db || !currentUser) return
-    if (!viewOnly && selected.name === fileName && saveState === 'dirty') {
+    if (!viewOnly && selected.name === fileName &&
+      (saveState === 'dirty' || saveState === 'saving' || pendingMovesRef.current.length > 0)) {
       window.alert('未保存の変更があります。保存してから名前を変更してください。')
       return
     }
@@ -908,19 +968,54 @@ function EditorApp() {
     const currentUser = userRef.current
     const currentFileName = fileNameRef.current
     const view = editorView.current
+    const database = db
     if (viewOnly) {
       await saveVirtualView()
       return
     }
-    if (!db || !currentUser || !view || saveStateRef.current === 'saving') return
+    if (!database || !currentUser || !view || saveStateRef.current === 'saving') return
 
     setFileSaveState('saving')
     const textToSave = currentEditorFullText()
     const normalized = normalizeDocumentText(textToSave)
+    const moves = pendingMovesRef.current
+    let moveError = '移動を保存できませんでした。元のファイルにはまだ保存されています。'
 
     try {
-      await saveFile(db, currentUser.uid, currentFileName, normalized)
+      if (moves.length) {
+        const source = await readExistingFile(database, currentUser.uid, currentFileName)
+        if (editorView.current !== view || fileNameRef.current !== currentFileName) return
+        if (!source) {
+          moveError = '移動元のファイルが見つかりません。移動は保留中です。'
+          throw new Error(moveError)
+        }
+        const acceptedContent = pendingRemoteFileRef.current?.content ?? syncedContentRef.current
+        if (acceptedContent === undefined || !sameDocumentContent(source.content, acceptedContent)) {
+          pendingRemoteFileRef.current = source
+          setPendingRemoteFile(source)
+          setConflictLocalContent(currentEditorFullText())
+          setFileSaveState('conflict')
+          setMoveNotice('移動元が別の画面で更新されています。移動は保留中です。')
+          return
+        }
+        const destinations = await Promise.all([...new Set(moves.map((move) => move.destination))]
+          .map(async (name) => {
+            const file = await readExistingFile(database, currentUser.uid, name)
+            if (!file) throw new Error(`移動先「${name}」が見つかりません。移動は保留中です。`)
+            const lines = moves.filter((move) => move.destination === name).map((move) => move.line)
+            return { ...file, content: appendMovedTasks(file.content, lines) }
+          }))
+        if (editorView.current !== view || fileNameRef.current !== currentFileName) return
+        await saveFilesWithRevision(database, currentUser.uid, [{ ...source, content: normalized }, ...destinations])
+      } else {
+        await saveFile(database, currentUser.uid, currentFileName, normalized)
+      }
       if (fileNameRef.current !== currentFileName || editorView.current !== view) return
+      if (moves.length) {
+        pendingMovesRef.current = []
+        setPendingMoveCount(0)
+        setMoveNotice(`${moves.length} 件のタスクを移動しました。`)
+      }
       syncedContentRef.current = normalized
       pendingRemoteFileRef.current = null
       setPendingRemoteFile(null)
@@ -956,7 +1051,10 @@ function EditorApp() {
         restoreCursorOffsetInScroller(view, nextSelection, restoreOffset)
       }
       setFileSaveState('saved')
-    } catch {
+    } catch (error) {
+      if (moves.length) {
+        setMoveNotice(error instanceof Error && error.message.startsWith('移動先「') ? error.message : moveError)
+      }
       if (fileNameRef.current === currentFileName) setFileSaveState('error')
     }
   }, [captureCursorRestoreTarget, currentEditorFullText, saveVirtualView, setFileSaveState, updateFileSaveState, viewOnly])
@@ -1048,6 +1146,7 @@ function EditorApp() {
 
   useEffect(() => {
     const handleFilterShortcut = (event: KeyboardEvent) => {
+      if (exportSource) return
       if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return
       const key = event.key.toLowerCase()
       if (event.shiftKey && key === 'f') {
@@ -1070,10 +1169,11 @@ function EditorApp() {
     }
     window.addEventListener('keydown', handleFilterShortcut)
     return () => window.removeEventListener('keydown', handleFilterShortcut)
-  }, [openFilter, openFind, openReplace, toggleFilter])
+  }, [exportSource, openFilter, openFind, openReplace, toggleFilter])
 
   useEffect(() => {
     const handleGlobalSidebarShortcut = (event: KeyboardEvent) => {
+      if (exportSource) return
       if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.key.toLowerCase() !== 'b') return
       if (event.defaultPrevented) return
 
@@ -1084,7 +1184,7 @@ function EditorApp() {
 
     window.addEventListener('keydown', handleGlobalSidebarShortcut)
     return () => window.removeEventListener('keydown', handleGlobalSidebarShortcut)
-  }, [closeFileDrawer, fileDrawerOpen, openFileDrawer])
+  }, [closeFileDrawer, exportSource, fileDrawerOpen, openFileDrawer])
 
   useEffect(() => {
     if (!fileContextMenu) return undefined
@@ -1762,8 +1862,15 @@ function EditorApp() {
     if (ref) await openReference(ref)
   }, [openReference])
 
-  const exportCurrentFile = useCallback(() => {
-    downloadText(fileNameRef.current, editorView.current?.state.doc.toString() ?? '')
+  const openExport = useCallback(() => {
+    const view = editorView.current
+    if (!view) return
+    setSessionMenuOpen(false)
+    setExportSource({
+      text: view.state.doc.toString(),
+      filtered: filterActiveRef.current,
+      fileName: fileNameRef.current,
+    })
   }, [])
 
   const doneCurrentLine = useCallback(() => {
@@ -1789,6 +1896,11 @@ function EditorApp() {
     const remoteFile = pendingRemoteFileRef.current
     if (!view || remoteFile === null) return
     const remoteContent = remoteFile.content
+    if (pendingMovesRef.current.length) {
+      pendingMovesRef.current = []
+      setPendingMoveCount(0)
+      setMoveNotice('リモートを読み込み、保留中の移動を取り消しました。')
+    }
 
     syncedContentRef.current = remoteContent
     parkedTextRef.current = ''
@@ -1843,7 +1955,7 @@ function EditorApp() {
         }
 
         const currentContent = currentEditorFullText()
-        if (sameDocumentContent(currentContent, remoteFile.content)) {
+        if (!pendingMovesRef.current.length && sameDocumentContent(currentContent, remoteFile.content)) {
           syncedContentRef.current = remoteFile.content
           pendingRemoteFileRef.current = null
           setPendingRemoteFile(null)
@@ -2025,6 +2137,7 @@ function EditorApp() {
               ? joinFilterParts(parkedTextRef.current, update.state.doc.toString())
               : update.state.doc.toString()
             setCurrentFileRefs(collectFileRefs(currentText))
+            if (!viewOnlyRef.current) setMoveRoutes(taskMoveRoutes(currentText))
             if (!viewOnlyRef.current && saveStateRef.current !== 'saving' && saveStateRef.current !== 'conflict') {
               updateFileSaveState(currentText)
             }
@@ -2059,6 +2172,11 @@ function EditorApp() {
             return false
           },
           keydown(event, view) {
+            if (event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && !event.isComposing &&
+              !event.repeat && /^[0-9]$/.test(event.key) && moveCurrentTask(view, event.key)) {
+              event.preventDefault()
+              return true
+            }
             const hasTextSelection = view.state.selection.ranges.some((range) => !range.empty)
             // A selection in an Execution view can cross source files, so a
             // native deletion would be rejected by the virtual-document
@@ -2147,6 +2265,7 @@ function EditorApp() {
     }
   }, [
     closeFilter,
+    moveCurrentTask,
     deleteViewTasks,
     pasteDocumentLines,
     pasteViewTasks,
@@ -2429,6 +2548,13 @@ function EditorApp() {
           ) : (
             <span className="file-name-label" title={fileName}>{fileName}</span>
           )}
+          {viewOnly && (
+            <button type="button" onClick={toggleFilter} aria-pressed={filterOpen}>
+              Filter
+            </button>
+          )}
+        </div>
+        <div className="session-controls">
           <button
             type="button"
             className={`save-state save-state-${saveState}`}
@@ -2444,13 +2570,6 @@ function EditorApp() {
           >
             {statusLabel}
           </button>
-          {viewOnly && (
-            <button type="button" onClick={toggleFilter} aria-pressed={filterOpen}>
-              Filter
-            </button>
-          )}
-        </div>
-        <div className="session-controls">
           <button type="button" onClick={doneCurrentLine}>
             Done
           </button>
@@ -2473,10 +2592,7 @@ function EditorApp() {
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => {
-                    setSessionMenuOpen(false)
-                    exportCurrentFile()
-                  }}
+                  onClick={openExport}
                 >
                   Export
                 </button>
@@ -2493,6 +2609,18 @@ function EditorApp() {
           </div>
         </div>
       </header>
+
+      {exportSource && (
+        <ExportDialog
+          text={exportSource.text}
+          filtered={exportSource.filtered}
+          onDownload={(text) => downloadText(exportSource.fileName, text)}
+          onClose={() => {
+            setExportSource(null)
+            editorView.current?.focus()
+          }}
+        />
+      )}
 
       {conflictModalOpen && (
         <div className="modal-backdrop" role="presentation">
@@ -2570,7 +2698,6 @@ function EditorApp() {
         <div className="today-progress">
           {todayTaskTotal > 0 ? (
             <>
-              <span>完了</span>
               <span
                 className="today-progress-bar"
                 role="progressbar"
@@ -2582,13 +2709,21 @@ function EditorApp() {
               >
                 <span className="today-progress-completed" style={{ width: `${todayCompletionPercent}%` }} />
               </span>
-              <span>未完了 ({todayCompletionPercent}%)</span>
+              <span>完了 {todayCompletionPercent}%</span>
             </>
           ) : (
             <span>今日のタスクなし</span>
           )}
           <span className="work-forecast">作業予測: {formatWorkForecast(todayTaskSummary.estimatedMinutes)}</span>
         </div>
+        {(moveNotice || pendingMoveCount > 0) && (
+          <div className="task-move-status">
+            <span role="status">{moveNotice}</span>
+            {pendingMoveCount > 0 && (
+              <button type="button" onClick={cancelTaskMoves} disabled={saveState === 'saving'}>移動を取り消す</button>
+            )}
+          </div>
+        )}
         <div className="shortcut-help" ref={shortcutHelpRef}>
           <button
             type="button"
@@ -2610,6 +2745,22 @@ function EditorApp() {
                 <div><dt>Ctrl+Shift+↑/↓</dt><dd>日付を移動</dd></div>
                 <div><dt>Ctrl+R</dt><dd>ref を開く</dd></div>
                 <div><dt>Ctrl+クリック</dt><dd>URL / ref を開く</dd></div>
+                {[...moveRoutes].sort(([a], [b]) => a.localeCompare(b)).map(([key, destination]) => (
+                  <div key={key}>
+                    <dt>Ctrl+{key}</dt>
+                    <dd>
+                      <button type="button" onClick={() => {
+                        const view = editorView.current
+                        if (view && moveCurrentTask(view, key)) {
+                          setShortcutHelpOpen(false)
+                          view.focus()
+                        }
+                      }}>
+                        {destination} へ移動
+                      </button>
+                    </dd>
+                  </div>
+                ))}
               </dl>
             </section>
           )}
