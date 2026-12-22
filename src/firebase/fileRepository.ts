@@ -173,6 +173,18 @@ export function subscribeFile(
   )
 }
 
+export async function readExistingFile(db: Firestore, uid: string, fileName: string): Promise<EditaskFile | null> {
+  const snapshot = await getDoc(fileDoc(db, uid, fileName))
+  const data = snapshot.data()
+  if (!data) return null
+  return {
+    name: fileName,
+    content: String(data.content ?? ''),
+    revision: Number(data.revision ?? 0),
+    updatedAt: data.updatedAt,
+  }
+}
+
 export async function saveFile(
   db: Firestore,
   uid: string,
