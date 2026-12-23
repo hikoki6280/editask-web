@@ -2,15 +2,24 @@ import { classifyDocumentLines } from './documentStructure'
 
 export type PendingTaskMove = { destination: string; line: string }
 
+export function parseTaskMoveLine(line: string) {
+  const text = line.trim()
+  const match = /^move([0-9]):\s*(.+)$/.exec(text)
+  if (!match) return undefined
+
+  const destination = match[2].trim().replace(/\.txt$/i, '')
+  if (!destination) return undefined
+  return { key: match[1], destination, from: line.length - line.trimStart().length, length: text.length }
+}
+
 export function taskMoveRoutes(text: string): Map<string, string> {
   const lines = text.replace(/\r\n?/g, '\n').split('\n')
   const kinds = classifyDocumentLines(lines.join('\n'))
   const routes = new Map<string, string>()
   lines.forEach((line, index) => {
     if (kinds[index] !== 'memoBody') return
-    const match = /^\s*move([0-9]):\s*(.+?)\s*$/.exec(line)
-    const destination = match?.[2].trim().replace(/\.txt$/i, '')
-    if (match && destination) routes.set(match[1], destination)
+    const route = parseTaskMoveLine(line)
+    if (route) routes.set(route.key, route.destination)
   })
   return routes
 }
