@@ -16,6 +16,7 @@ import {
 } from '../domain/editaskText'
 import { findHttpUrls } from '../domain/httpUrls'
 import { isSeparatorLine } from '../domain/separatorLine'
+import { parseTaskMoveLine } from '../domain/taskMove'
 import { matchesViewSelector, parseViewRef } from '../domain/viewRef'
 
 const attrMark = Decoration.mark({ class: 'cm-editask-attr' })
@@ -198,8 +199,16 @@ function addInlineDecorations(
   builder: RangeSetBuilder<Decoration>,
   lineFrom: number,
   lineText: string,
+  kind: DocumentLineKind,
   fileNames: ReadonlySet<string> | undefined,
 ) {
+  const move = kind === 'memoBody' ? parseTaskMoveLine(lineText) : undefined
+  if (move) {
+    const mark = fileNames && !fileNames.has(move.destination) ? missingRefMark : attrMark
+    builder.add(lineFrom + move.from, lineFrom + move.from + move.length, mark)
+    return
+  }
+
   const decorations: InlineDecoration[] = []
   const dateMatch = dateLineRe.exec(lineText)
   const dow = dateMatch?.groups?.dow
@@ -261,7 +270,7 @@ function buildDecorations(view: EditorView, fileNames: ReadonlySet<string> | und
       const lineText = line.text
       const kind = lineKinds[line.number - 1] ?? 'content'
       addLineDecorations(builder, line.from, lineText, kind, sectionStarts.has(line.number))
-      addInlineDecorations(builder, line.from, lineText, fileNames)
+      addInlineDecorations(builder, line.from, lineText, kind, fileNames)
 
       if (line.to >= range.to || line.number >= view.state.doc.lines) break
       line = view.state.doc.line(line.number + 1)

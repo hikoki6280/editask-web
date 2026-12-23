@@ -28,6 +28,7 @@ import {
   type Task,
 } from './domain/editaskText'
 import { editaskHighlightExtensions } from './editor/editaskExtensions'
+import { moveTaskTransaction, taskMoveEffect, taskMoveHistory, type TaskMoveAction } from './editor/taskMoveHistory'
 import { sourceGutter } from './editor/sourceGutter'
 import { buildFileQuickSearchCandidates, quickSearchFiles } from './domain/fileQuickSearch'
 import { db, firebaseEnabled } from './firebase/client'
@@ -455,6 +456,7 @@ function EditorApp() {
   const parkedTextRef = useRef('')
   const pendingRemoteFileRef = useRef<EditaskFile | null>(null)
   const pendingMovesRef = useRef<PendingTaskMove[]>([])
+  const finishedMovesRef = useRef(new WeakSet<PendingTaskMove>())
   const sourceGutterCompartment = useRef(new Compartment())
   const readOnlyCompartment = useRef(new Compartment())
   const refHighlightCompartment = useRef(new Compartment())
@@ -491,7 +493,6 @@ function EditorApp() {
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false)
   const [moveRoutes, setMoveRoutes] = useState<Map<string, string>>(() => new Map())
   const [moveNotice, setMoveNotice] = useState('')
-  const [pendingMoveCount, setPendingMoveCount] = useState(0)
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false)
   const [exportSource, setExportSource] = useState<{ text: string; filtered: boolean; fileName: string } | null>(null)
   const [fileContextMenu, setFileContextMenu] = useState<FileContextMenu | null>(null)
@@ -610,35 +611,77 @@ function EditorApp() {
       return true
     }
 
-    const from = line.to < view.state.doc.length || line.number === 1 ? line.from : line.from - 1
-    const to = Math.min(view.state.doc.length, line.to + 1)
-    pendingMovesRef.current = [...pendingMovesRef.current, { destination, line: line.text }]
-    setPendingMoveCount(pendingMovesRef.current.length)
-    view.dispatch({
-      changes: { from, to },
-      selection: { anchor: from },
-      scrollIntoView: true,
-      annotations: Transaction.addToHistory.of(false),
-    })
-    setMoveNotice(`「${destination}」への移動を保留しました。Ctrl+S で確定します。`)
+    view.dispatch(moveTaskTransaction(view.state, { destination, line: line.text }, line.from))
     return true
   }, [currentEditorFullText])
 
-  const cancelTaskMoves = useCallback(() => {
-    const view = editorView.current
-    if (!view || saveStateRef.current === 'saving' || !pendingMovesRef.current.length) return
-    const restored = appendMovedTasks(currentEditorFullText(), pendingMovesRef.current.map((move) => move.line))
-    pendingMovesRef.current = []
-    setPendingMoveCount(0)
-    const { parkedText, visibleText } = splitForFilter(restored, filterQueryRef.current)
-    parkedTextRef.current = parkedText
-    view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: visibleText },
-      annotations: Transaction.addToHistory.of(false),
-    })
-    setMoveNotice('保留中のタスクを移動元に戻しました。')
-    view.focus()
-  }, [currentEditorFullText])
+  const applyTaskMove = useCallback((view: EditorView, effect: TaskMoveAction) => {
+    const { move, remove, position } = effect
+    const doc = view.state.doc
+    const nearby = doc.lineAt(Math.min(position, doc.length))
+    const annotations = Transaction.addToHistory.of(false)
+    const finished = finishedMovesRef.current.has(move)
+
+    if (remove) {
+      const lines = doc.toString().split('\n')
+      const kinds = classifyDocumentLines(doc.toString())
+      const matches = (line: string, index: number) => line === move.line && kinds[index] === 'content'
+      const index = matches(nearby.text, nearby.number - 1) ? nearby.number - 1 : lines.findIndex(matches)
+      if (index < 0) {
+        // A filter can hide a restored line before the user redoes the move.
+        const parkedLines = parkedTextRef.current.split('\n')
+        const parkedKinds = classifyDocumentLines(parkedTextRef.current)
+        const parkedIndex = parkedLines.findIndex((line, index) => line === move.line && parkedKinds[index] === 'content')
+        if (parkedIndex < 0) {
+          setMoveNotice('元に戻したタスク行が見つかりません。')
+          return
+        }
+        parkedLines.splice(parkedIndex, 1)
+        parkedTextRef.current = parkedLines.join('\n')
+      }
+      if (!finished && !pendingMovesRef.current.includes(move)) {
+        pendingMovesRef.current = [...pendingMovesRef.current, move]
+      }
+      if (index >= 0) {
+        const line = doc.line(index + 1)
+        const from = line.to < doc.length || line.number === 1 ? line.from : line.from - 1
+        view.dispatch({
+          changes: { from, to: Math.min(doc.length, line.to + 1) },
+          selection: { anchor: from },
+          scrollIntoView: true,
+          annotations,
+        })
+      }
+      setMoveNotice(finished ? '移動元の行を再度削除しました。' : `「${move.destination}」への移動を保留しました。Ctrl+S で確定します。`)
+    } else {
+      pendingMovesRef.current = pendingMovesRef.current.filter((pending) => pending !== move)
+      if (filterActiveRef.current && !move.line.includes(filterQueryRef.current)) {
+        parkedTextRef.current = appendMovedTasks(parkedTextRef.current, [move.line])
+      } else {
+        const atEnd = position >= doc.length
+        const kinds = classifyDocumentLines(doc.toString())
+        const delimitersBefore = kinds.slice(0, nearby.number - 1)
+        const beforeClosingDelimiter = !atEnd && kinds[nearby.number - 1] === 'memoDelimiter'
+        const insideMemo = kinds[nearby.number - 1] === 'memoBody' || beforeClosingDelimiter
+        const memoStart = insideMemo && delimitersBefore.filter((kind) => kind === 'memoDelimiter').length % 2 === 1
+          ? doc.line(delimitersBefore.lastIndexOf('memoDelimiter') + 1).from
+          : undefined
+        const from = memoStart ?? (atEnd ? doc.length : nearby.from)
+        const afterLastLine = memoStart === undefined && atEnd && doc.length > 0
+        const insert = afterLastLine ? '\n' + move.line : from < doc.length ? move.line + '\n' : move.line
+        view.dispatch({
+          changes: { from, insert },
+          selection: { anchor: from + Number(afterLastLine) },
+          scrollIntoView: true,
+          annotations,
+        })
+      }
+      setMoveNotice('タスクを移動元に戻しました。')
+    }
+    if (saveStateRef.current !== 'saving' && saveStateRef.current !== 'conflict') {
+      updateFileSaveState(currentEditorFullText())
+    }
+  }, [currentEditorFullText, updateFileSaveState])
 
   const displayedFiles = useMemo(
     () =>
@@ -1006,14 +1049,18 @@ function EditorApp() {
             return { ...file, content: appendMovedTasks(file.content, lines) }
           }))
         if (editorView.current !== view || fileNameRef.current !== currentFileName) return
+        if (moves !== pendingMovesRef.current) {
+          updateFileSaveState(currentEditorFullText())
+          return
+        }
         await saveFilesWithRevision(database, currentUser.uid, [{ ...source, content: normalized }, ...destinations])
       } else {
         await saveFile(database, currentUser.uid, currentFileName, normalized)
       }
       if (fileNameRef.current !== currentFileName || editorView.current !== view) return
       if (moves.length) {
-        pendingMovesRef.current = []
-        setPendingMoveCount(0)
+        for (const move of moves) finishedMovesRef.current.add(move)
+        pendingMovesRef.current = pendingMovesRef.current.filter((move) => !finishedMovesRef.current.has(move))
         setMoveNotice(`${moves.length} 件のタスクを移動しました。`)
       }
       syncedContentRef.current = normalized
@@ -1039,6 +1086,7 @@ function EditorApp() {
           changes: { from: 0, to: view.state.doc.length, insert: nextParts.visibleText },
           selection: { anchor: nextSelection },
           scrollIntoView: true,
+          annotations: Transaction.addToHistory.of(false),
         })
         restoreCursorOffsetInScroller(view, nextSelection, restoreOffset)
       } else {
@@ -1047,6 +1095,7 @@ function EditorApp() {
           changes: { from: 0, to: view.state.doc.length, insert: normalized },
           selection: { anchor: nextSelection },
           scrollIntoView: true,
+          annotations: Transaction.addToHistory.of(false),
         })
         restoreCursorOffsetInScroller(view, nextSelection, restoreOffset)
       }
@@ -1897,8 +1946,8 @@ function EditorApp() {
     if (!view || remoteFile === null) return
     const remoteContent = remoteFile.content
     if (pendingMovesRef.current.length) {
+      for (const move of pendingMovesRef.current) finishedMovesRef.current.add(move)
       pendingMovesRef.current = []
-      setPendingMoveCount(0)
       setMoveNotice('リモートを読み込み、保留中の移動を取り消しました。')
     }
 
@@ -2005,8 +2054,16 @@ function EditorApp() {
     editorView.current = new EditorView({
       parent: editorHost.current,
       doc: '',
+      dispatchTransactions(transactions, view) {
+        const moveActions = transactions.flatMap((transaction) =>
+          transaction.effects.flatMap((effect) => effect.is(taskMoveEffect) ? [effect.value] : []),
+        )
+        view.update(transactions)
+        for (const action of moveActions) applyTaskMove(view, action)
+      },
       extensions: [
         editaskSetup,
+        taskMoveHistory,
         search(),
         EditorState.phrases.of({
           'match case': '大文字と小文字を区別',
@@ -2172,10 +2229,14 @@ function EditorApp() {
             return false
           },
           keydown(event, view) {
-            if (event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && !event.isComposing &&
-              !event.repeat && /^[0-9]$/.test(event.key) && moveCurrentTask(view, event.key)) {
-              event.preventDefault()
-              return true
+            if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey &&
+              !event.isComposing && !event.repeat) {
+              // Shift changes event.key to a symbol on the main number row.
+              const digit = /^(?:Digit|Numpad)([0-9])$/.exec(event.code)?.[1]
+              if (digit && moveCurrentTask(view, digit)) {
+                event.preventDefault()
+                return true
+              }
             }
             const hasTextSelection = view.state.selection.ranges.some((range) => !range.empty)
             // A selection in an Execution view can cross source files, so a
@@ -2264,6 +2325,7 @@ function EditorApp() {
       editorView.current = null
     }
   }, [
+    applyTaskMove,
     closeFilter,
     moveCurrentTask,
     deleteViewTasks,
@@ -2716,13 +2778,8 @@ function EditorApp() {
           )}
           <span className="work-forecast">作業予測: {formatWorkForecast(todayTaskSummary.estimatedMinutes)}</span>
         </div>
-        {(moveNotice || pendingMoveCount > 0) && (
-          <div className="task-move-status">
-            <span role="status">{moveNotice}</span>
-            {pendingMoveCount > 0 && (
-              <button type="button" onClick={cancelTaskMoves} disabled={saveState === 'saving'}>移動を取り消す</button>
-            )}
-          </div>
+        {moveNotice && (
+          <div className="task-move-status" role="status">{moveNotice}</div>
         )}
         <div className="shortcut-help" ref={shortcutHelpRef}>
           <button
@@ -2747,7 +2804,7 @@ function EditorApp() {
                 <div><dt>Ctrl+クリック</dt><dd>URL / ref を開く</dd></div>
                 {[...moveRoutes].sort(([a], [b]) => a.localeCompare(b)).map(([key, destination]) => (
                   <div key={key}>
-                    <dt>Ctrl+{key}</dt>
+                    <dt>Ctrl+Shift+{key}</dt>
                     <dd>
                       <button type="button" onClick={() => {
                         const view = editorView.current
