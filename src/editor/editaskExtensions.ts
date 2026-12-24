@@ -10,14 +10,14 @@ import {
   parseEstimateMinutes,
   parseRecurrenceNumberList,
   parseRecurrenceWeekdays,
-  parseTaskLine,
-  taskAttributePattern,
+  taskAttributeTokens,
   taskDisplaySection,
 } from '../domain/editaskText'
 import { findHttpUrls } from '../domain/httpUrls'
 import { isSeparatorLine } from '../domain/separatorLine'
 import { parseTaskMoveLine } from '../domain/taskMove'
 import { matchesViewSelector, parseViewRef } from '../domain/viewRef'
+import { taskAttributeIcons, type TaskAttributeDetails } from './taskAttributeIcons'
 
 const attrMark = Decoration.mark({ class: 'cm-editask-attr' })
 const invalidAttrMark = Decoration.mark({ class: 'cm-editask-invalid-attr' })
@@ -31,8 +31,6 @@ const memoLine = Decoration.line({ class: 'cm-editask-memo' })
 const completedLine = Decoration.line({ class: 'cm-editask-completed' })
 const startedLine = Decoration.line({ class: 'cm-editask-started' })
 const automaticSectionLine = Decoration.line({ class: 'cm-editask-auto-section' })
-const overdueLine = Decoration.line({ class: 'cm-editask-overdue' })
-const criticalOverdueLine = Decoration.line({ class: 'cm-editask-overdue-critical' })
 
 class RepPreviewWidget extends WidgetType {
   private readonly text: string
@@ -115,11 +113,6 @@ function addLineDecorations(
     builder.add(lineFrom, lineFrom, startedLine)
   }
 
-  if (kind === 'content' && taskDisplaySection(lineText) === 'todayTodo') {
-    const overdue = parseTaskLine(lineText).attrs.overdue ?? 0
-    if (overdue >= 3) builder.add(lineFrom, lineFrom, criticalOverdueLine)
-    else if (overdue >= 1) builder.add(lineFrom, lineFrom, overdueLine)
-  }
 
   if (kind === 'content' && isSeparatorLine(lineText)) {
     builder.add(lineFrom, lineFrom, separatorLine)
@@ -222,11 +215,8 @@ function addInlineDecorations(
   }
 
   const refUrlRanges: Array<{ from: number; to: number }> = []
-  for (const match of lineText.matchAll(taskAttributePattern)) {
-    const key = match.groups?.estimate ?? match.groups?.key ?? ''
-    const val = match.groups?.estimateValue ?? match.groups?.val ?? ''
-    const from = match.index ?? 0
-    const to = from + match[0].length
+  for (const { name: key, value: val, from, to, escapes, text } of taskAttributeTokens(lineText)) {
+    if (escapes) continue
     if (
       (key === 'days' && !parseRecurrenceWeekdays(val) && !parseRecurrenceNumberList(val, 31)) ||
       (key === 'months' && !parseRecurrenceNumberList(val, 12)) ||
@@ -234,11 +224,12 @@ function addInlineDecorations(
       (key === 'm' && parseEstimateMinutes(val) === undefined)
     ) {
       decorations.push({ from, to, decoration: invalidAttrMark })
-    } else if (key === 'ref' || key === 'r') {
+    } else if (key === 'ref') {
+      const refKey = text.startsWith('r:') ? 'r' : 'ref'
       if (isUrlRef(val)) {
         decorations.push({ from, to, decoration: refUrlMark })
-        refUrlRanges.push({ from: from + key.length + 1, to })
-      } else addFileRefDecorations(decorations, from, key, val, fileNames)
+        refUrlRanges.push({ from: from + refKey.length + 1, to })
+      } else addFileRefDecorations(decorations, from, refKey, val, fileNames)
     } else if (key === 'overdue' && /^\d+$/.test(val) && Number(val) >= 3) {
       decorations.push({ from, to, decoration: criticalOverdueAttrMark })
     } else if (key === 'overdue' && /^\d+$/.test(val) && Number(val) >= 1) {
@@ -297,7 +288,7 @@ function buildRepPreview(view: EditorView): DecorationSet {
   return builder.finish()
 }
 
-function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined) {
+function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined, compact: boolean) {
   const syntaxHighlight = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet
@@ -332,9 +323,16 @@ function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined) {
     { decorations: (plugin) => plugin.decorations },
   )
 
-  return [syntaxHighlight, repPreview]
+  return compact ? syntaxHighlight : [syntaxHighlight, repPreview]
 }
 
-export function editaskHighlightExtensions(fileNames?: ReadonlySet<string>) {
-  return [documentLineKindsField, createEditaskHighlight(fileNames)]
+export function editaskHighlightExtensions(
+  fileNames?: ReadonlySet<string>,
+  compactDetails?: (details: TaskAttributeDetails) => void,
+) {
+  return [
+    documentLineKindsField,
+    createEditaskHighlight(fileNames, Boolean(compactDetails)),
+    compactDetails ? taskAttributeIcons(documentLineKindsField, compactDetails) : [],
+  ]
 }

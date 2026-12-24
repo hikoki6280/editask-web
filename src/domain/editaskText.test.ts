@@ -9,6 +9,8 @@ import {
   nextRecurringDate,
   normalizeDocumentText,
   parseEstimateMinutes,
+  parseTaskLine,
+  remainingTaskEstimateMinutes,
   shiftTaskDateLine,
   summarizeTodayTasks,
   taskDisplaySection,
@@ -232,6 +234,21 @@ describe('formatWorkForecast', () => {
 
   it('marks a completion time on the following day', () => {
     expect(formatWorkForecast(50, new Date(2026, 5, 26, 23, 20))).toBe('翌日 00:10 (残り50分)')
+  })
+})
+
+describe('remainingTaskEstimateMinutes', () => {
+  it('uses JST elapsed time and keeps negative remaining minutes after midnight', () => {
+    const task = parseTaskLine('23:58       2026/06/26 金 task m:5')
+    expect(remainingTaskEstimateMinutes(task, new Date('2026-06-26T14:59:00Z'))).toBe(4)
+    expect(remainingTaskEstimateMinutes(task, new Date('2026-06-26T15:05:00Z'))).toBe(-2)
+  })
+
+  it('only reports remaining time for a started task with an explicit estimate', () => {
+    const now = new Date('2026-06-26T15:00:00Z')
+    expect(remainingTaskEstimateMinutes(parseTaskLine('00:00 2026/06/27 土 task m:0'), now)).toBe(0)
+    expect(remainingTaskEstimateMinutes(parseTaskLine('00:00 2026/06/27 土 task'), now)).toBeUndefined()
+    expect(remainingTaskEstimateMinutes(parseTaskLine('23:58 00:00 2026/06/26 金 task m:5'), now)).toBeUndefined()
   })
 })
 
