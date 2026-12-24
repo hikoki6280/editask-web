@@ -1,6 +1,6 @@
 import { classifyDocumentLines } from './documentStructure'
 
-export type PendingTaskMove = { destination: string; line: string }
+export type PendingTaskMove = { destination: string; line: string; id?: number }
 
 export function parseTaskMoveLine(line: string) {
   const text = line.trim()

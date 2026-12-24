@@ -1,6 +1,5 @@
 import { classifyDocumentLines } from './documentStructure'
-import { parseTaskLine, taskAttributePattern, todayJst } from './editaskText'
-import { findHttpUrls } from './httpUrls'
+import { parseTaskLine, taskAttributeTokens, todayJst } from './editaskText'
 import { isSeparatorLine } from './separatorLine'
 
 export type ExportOptions = {
@@ -11,15 +10,13 @@ export type ExportOptions = {
 }
 
 function stripAttributes(text: string): string {
-  const urls = findHttpUrls(text)
-  let result = ''
-  let from = 0
-  for (const match of text.matchAll(taskAttributePattern)) {
-    if (urls.some((url) => match.index >= url.from && match.index < url.to)) continue
-    result += text.slice(from, match.index).trimEnd()
-    from = match.index + match[0].length
+  let result = text
+  for (const token of taskAttributeTokens(text).reverse()) {
+    result = token.escapes
+      ? result.slice(0, token.from - 1) + result.slice(token.from)
+      : result.slice(0, token.from).trimEnd() + result.slice(token.to)
   }
-  return (result + text.slice(from)).trimEnd()
+  return result.trimEnd()
 }
 
 export function buildExportText(text: string, options: ExportOptions, today = todayJst()): string {

@@ -689,6 +689,53 @@
   margin-left: 8px;
 }
 
+.selected-forecast-button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font: inherit;
+}
+
+.selected-forecast-dialog {
+  box-sizing: border-box;
+  width: min(500px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+}
+
+.selected-forecast-tasks {
+  display: grid;
+  grid-template-columns: max-content max-content max-content;
+  gap: 8px 6px;
+  margin: 12px 0 18px;
+  padding: 0 0 6px;
+  list-style: none;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.selected-forecast-task {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+}
+
+.selected-forecast-time {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.selected-forecast-default {
+  color: #5f6368;
+}
+
+.selected-forecast-default .visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .shortcut-help {
   position: relative;
   flex: 0 0 auto;
@@ -739,6 +786,7 @@
 
 .shortcut-help-popover dd {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .task-move-status {
@@ -747,12 +795,6 @@
   gap: 6px;
   align-items: center;
   overflow-wrap: anywhere;
-}
-
-.shortcut-help-popover dd button {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  text-align: left;
 }
 
 .conflict-file-option {
@@ -888,14 +930,72 @@
   color: #0f6b2f;
 }
 
-/* Inset shadows sit inside the line box, so warning markers never shift the
-   editor's established text and gutter columns. */
-.cm-line.cm-editask-overdue {
-  box-shadow: inset 3px 0 #d99a00;
+.cm-task-attribute-gutter {
+  border-right: 1px solid #d7dce3;
 }
 
-.cm-line.cm-editask-overdue-critical {
-  box-shadow: inset 3px 0 #c62828;
+.cm-task-attribute-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 3px;
+  white-space: nowrap;
+}
+
+.cm-task-attribute-icons .cm-task-attribute-button {
+  min-height: 0;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  line-height: inherit;
+  font-size: 12px;
+}
+
+.cm-task-attribute-icons .cm-task-attribute-button:hover {
+  background: #e8f0fe;
+}
+
+.cm-task-overdue-gutter {
+  width: 8px;
+}
+
+.cm-task-overdue-gutter .cm-task-attribute-icons {
+  display: flex;
+  height: 100%;
+  padding: 0;
+}
+
+.cm-task-overdue-gutter .cm-task-overdue-line {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-left: 3px solid #d99a00;
+  border-radius: 0;
+  background: transparent;
+}
+
+.cm-task-overdue-gutter .cm-task-overdue-line-critical {
+  border-left-color: #c62828;
+}
+
+.task-attribute-details {
+  margin: 0 0 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#attribute-push {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 4px 0 0;
+}
+
+#attribute-push-help {
+  margin: 4px 0 14px;
+  color: #5f6368;
 }
 
 .cm-editask-overdue-attr {

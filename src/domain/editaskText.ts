@@ -1,5 +1,6 @@
 ﻿import { splitDocumentRegions } from './documentStructure'
 import { classifyDocumentLines } from './documentStructure'
+import { findHttpUrls } from './httpUrls'
 import { isSeparatorLine } from './separatorLine'
 import { parseViewRef } from './viewRef'
 
@@ -39,6 +40,8 @@ export type TodayTaskSummary = {
   estimatedMinutes: number
 }
 
+export const DEFAULT_TASK_ESTIMATE_MINUTES = 5
+
 export type SourcedTaskLine = {
   line: string
   source: string
@@ -46,9 +49,25 @@ export type SourcedTaskLine = {
 }
 
 const LINE_RE =
-  /^\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?(?<date>\d{4}\/\d{1,2}\/\d{1,2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
+  /^(?<prefix>\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?)(?<date>\d{4}\/\d{1,2}\/\d{1,2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
 export const taskAttributePattern =
   /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<key>rep|days|months|hold|ref|r|overdue):(?<val>\S+))/g
+
+export function taskAttributeTokens(text: string) {
+  const urls = findHttpUrls(text)
+  return [...text.matchAll(taskAttributePattern)].flatMap((match) => {
+    const from = match.index
+    if (urls.some((url) => url.from <= from && from < url.to)) return []
+    const escapes = /\\+$/.exec(text.slice(0, from))?.[0].length ?? 0
+    const name = match.groups?.estimate ?? match.groups?.key ?? ''
+    return [{
+      from, to: from + match[0].length, escapes,
+      name: name === 'r' ? 'ref' : name,
+      value: match.groups?.estimateValue ?? match.groups?.val ?? '',
+      text: match[0],
+    }]
+  })
+}
 const POSITIVE_PRODUCT_RE = /^\d+(?:\*\d+)*$/
 const DATE_OFFSET_RE = /(?<y>\d{4})\/(?<m>\d{1,2})\/(?<d>\d{1,2})(?<off>[+-]\d+)/g
 const SHORT_N_RE = /^\s*n(?<off>[+-]\d+)?\s+(?<desc>.+)$/
@@ -79,7 +98,7 @@ function fromDate(date: Date): DateOnly {
   }
 }
 
-function addDays(date: DateOnly, days: number): DateOnly {
+export function addDays(date: DateOnly, days: number): DateOnly {
   const next = toDate(date)
   next.setUTCDate(next.getUTCDate() + days)
   return fromDate(next)
@@ -179,9 +198,8 @@ export function parseRecurrenceWeekdays(value: string): Set<Weekday> | undefined
 
 function parseAttrs(text: string): TaskAttrs {
   const attrs: TaskAttrs = {}
-  for (const match of text.matchAll(taskAttributePattern)) {
-    const key = match.groups?.estimate ?? match.groups?.key
-    const val = match.groups?.estimateValue ?? match.groups?.val ?? ''
+  for (const { name: key, value: val, escapes } of taskAttributeTokens(text)) {
+    if (escapes) continue
 
     if (key === 'rep') {
       const rep = parsePositiveProduct(val)
@@ -206,7 +224,7 @@ function parseAttrs(text: string): TaskAttrs {
     } else if (key === 'overdue') {
       const overdue = Number(val)
       if (Number.isInteger(overdue) && overdue >= 1) attrs.overdue = overdue
-    } else if (key === 'ref' || key === 'r') {
+    } else if (key === 'ref') {
       attrs.ref = val
     }
   }
@@ -243,6 +261,10 @@ export function parseTaskLine(line: string): Task {
     desc,
     attrs: parseAttrs(desc),
   }
+}
+
+export function taskDateOffset(line: string): number {
+  return LINE_RE.exec(line)?.groups?.prefix.length ?? 0
 }
 
 export function formatTaskLine(task: Task): string {
@@ -365,7 +387,13 @@ function daysBetween(from: DateOnly, to: DateOnly): number {
 }
 
 function withOverdue(task: Task, overdue: number | undefined): Task {
-  const desc = task.desc.replace(/\s*\boverdue:\S+/g, '').trim()
+  let desc = task.desc
+  for (const token of taskAttributeTokens(desc).reverse()) {
+    if (token.name === 'overdue' && !token.escapes) {
+      desc = desc.slice(0, token.from).trimEnd() + desc.slice(token.to)
+    }
+  }
+  desc = desc.trim()
   const nextDesc = overdue === undefined ? desc : `${desc}${desc ? ' ' : ''}overdue:${overdue}`
   return { ...task, desc: nextDesc, attrs: { ...task.attrs, overdue } }
 }
@@ -435,16 +463,41 @@ function renderTasks(tasks: Task[]): string {
   return tasks.map(formatTaskLine).join('\n')
 }
 
-function currentJstTimeText(): string {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Tokyo',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(new Date())
+const jstClockFormat = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Tokyo',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+})
+
+function currentJstTimeText(now = new Date()): string {
+  const parts = jstClockFormat.formatToParts(now)
   const hour = parts.find((part) => part.type === 'hour')?.value ?? '00'
   const minute = parts.find((part) => part.type === 'minute')?.value ?? '00'
   return `${hour}:${minute}`
+}
+
+export function formatJstCompletionTime(minutes: number, now: Date): string {
+  const [hours, currentMinutes] = currentJstTimeText(now).split(':').map(Number)
+  const total = hours * 60 + currentMinutes + minutes
+  const days = Math.floor(total / (24 * 60))
+  const hour = Math.floor(total / 60) % 24
+  const minute = total % 60
+  const dayLabel = days === 0 ? '' : days === 1 ? '翌日 ' : `${days}日後 `
+  return `${dayLabel}${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+}
+
+export function remainingTaskEstimateMinutes(task: Task, now = new Date()): number | undefined {
+  const estimate = task.attrs.estimateMinutes
+  if (estimate === undefined || !task.start || task.end || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.start)) {
+    return undefined
+  }
+  const [startHour, startMinute] = task.start.split(':').map(Number)
+  const [hour, minute] = currentJstTimeText(now).split(':').map(Number)
+  // The text format stores only a clock time. Use its most recent occurrence in JST.
+  const minutesPerDay = 24 * 60
+  const elapsed = (hour * 60 + minute - (startHour * 60 + startMinute) + minutesPerDay) % minutesPerDay
+  return estimate - elapsed
 }
 
 export function toggleTaskStartEndLine(line: string, nowText = currentJstTimeText()): string {
@@ -588,7 +641,7 @@ export function summarizeTodayTasks(text: string, today = todayJst()): TodayTask
         if (!separator) completed += 1
       } else {
         if (!separator) remaining += 1
-        const defaultMinutes = !separator && !('estimateMinutes' in task.attrs) ? 5 : 0
+        const defaultMinutes = !separator && !('estimateMinutes' in task.attrs) ? DEFAULT_TASK_ESTIMATE_MINUTES : 0
         estimatedMinutes += task.attrs.estimateMinutes ?? defaultMinutes
       }
     }
