@@ -1,12 +1,13 @@
-import { invertedEffects } from '@codemirror/commands'
-import { ChangeSet, StateEffect, StateField, Text, type EditorState, type Line, type TransactionSpec } from '@codemirror/state'
+import { invertedEffects, isolateHistory } from '@codemirror/commands'
+import { ChangeSet, EditorState, StateEffect, StateField, Text, type Line, type TransactionSpec } from '@codemirror/state'
 import { classifyDocumentLines } from '../domain/documentStructure'
+import { parseTaskLine, taskDateOffset, toggleTaskStartEndLineWithNext, withTaskTimePrefix } from '../domain/editaskText'
 import { joinTaskAttributes, matchTaskAttributeName, serializeDraftTaskLine, serializeTaskLine, splitTaskAttributes } from '../domain/taskAttributes'
 
 let nextTaskId = 0
 const newTaskId = () => ++nextTaskId
 
-export type EditorTaskRow = { id: number; attributes: readonly string[] }
+export type EditorTaskRow = { id: number; attributes: readonly string[]; timePrefix?: string }
 export type EditorTaskLine = EditorTaskRow & { body: string }
 
 type PositionedRow = EditorTaskRow & { position: number }
@@ -20,13 +21,15 @@ const patchRows = StateEffect.define<RowPatch>({
 })
 const resetRows = StateEffect.define<readonly EditorTaskRow[]>()
 type AttributeEdit = { name: string; from: readonly string[]; to: readonly string[] }
-
-export const pushRowAttributes = StateEffect.define<{
+type TaskRowEdit = {
   id: number
-  edits: readonly AttributeEdit[]
-}>()
+  edits?: readonly AttributeEdit[]
+  time?: { from: string | undefined; to: string | undefined }
+}
 
-export function applyAttributeEdits(
+export const editTaskRow = StateEffect.define<TaskRowEdit>()
+
+function applyAttributeEdits(
   attributes: readonly string[],
   edits: readonly AttributeEdit[],
 ): readonly string[] {
@@ -40,6 +43,12 @@ export function applyAttributeEdits(
     next.splice(index < 0 ? next.length : index, 0, ...to)
   }
   return next
+}
+
+export function applyTaskRowEdit<Row extends EditorTaskRow>(row: Row, { edits, time }: TaskRowEdit): Row {
+  const attributes = edits ? applyAttributeEdits(row.attributes, edits) : row.attributes
+  const timePrefix = time && time.from === row.timePrefix ? time.to : row.timePrefix
+  return attributes === row.attributes && timePrefix === row.timePrefix ? row : { ...row, attributes, timePrefix }
 }
 
 function mapRows(rows: readonly EditorTaskRow[], oldDoc: Text, doc: Text, changes: ChangeSet, patch?: RowPatch) {
@@ -81,11 +90,10 @@ export const taskAttributeRows = StateField.define<readonly EditorTaskRow[]>({
   create: (state) => Array.from({ length: state.doc.lines }, () => ({ id: newTaskId(), attributes: [] })),
   update(rows, transaction) {
     const reset = transaction.effects.find((effect) => effect.is(resetRows))
-    if (reset) return reset.value
     const patch = transaction.effects.find((effect) => effect.is(patchRows))
-    let next = rows
+    let next = reset?.value ?? rows
 
-    if (transaction.docChanged || patch) {
+    if (!reset && (transaction.docChanged || patch)) {
       const doc = transaction.newDoc
       const mapped = mapRows(rows, transaction.startState.doc, doc, transaction.changes, patch?.value)
       next = Array.from({ length: doc.lines }, (_, index) =>
@@ -93,17 +101,22 @@ export const taskAttributeRows = StateField.define<readonly EditorTaskRow[]>({
       )
     }
 
-    const pushes = transaction.effects.filter((effect) => effect.is(pushRowAttributes))
-    if (!pushes.length) return next
-    const edits = new Map(pushes.map(({ value }) => [value.id, value.edits]))
-    return next.map((row) => edits.has(row.id) ? { ...row, attributes: applyAttributeEdits(row.attributes, edits.get(row.id)!) } : row)
+    const edits = new Map(transaction.effects.flatMap((effect) => effect.is(editTaskRow) ? [[effect.value.id, effect.value] as const] : []))
+    if (!edits.size) return next
+    return next.map((row) => edits.has(row.id) ? applyTaskRowEdit(row, edits.get(row.id)!) : row)
   },
 })
 
 export const taskAttributeHistory = invertedEffects.of((transaction) => {
-  const effects: StateEffect<unknown>[] = transaction.effects.flatMap((effect) => effect.is(pushRowAttributes)
-    ? [pushRowAttributes.of({ id: effect.value.id, edits: effect.value.edits.map(({ name, from, to }) => ({ name, from: to, to: from })) })]
-    : [])
+  const effects: StateEffect<unknown>[] = transaction.effects.flatMap((effect) => {
+    if (!effect.is(editTaskRow)) return []
+    const { id, edits, time } = effect.value
+    return [editTaskRow.of({
+      id,
+      edits: edits?.map(({ name, from, to }) => ({ name, from: to, to: from })),
+      time: time && { from: time.to, to: time.from },
+    })]
+  })
   if (!transaction.docChanged) return effects
 
   const previous = transaction.startState.field(taskAttributeRows)
@@ -117,7 +130,7 @@ export const taskAttributeHistory = invertedEffects.of((transaction) => {
   const restoredIds = new Set(previous.map(({ id }) => id))
   const positions = previous.flatMap((row, index) => {
     const replacement = natural.get(index + 1)
-    if (row.id === replacement?.id && row.attributes === replacement.attributes) return []
+    if (row.id === replacement?.id && row.attributes === replacement.attributes && row.timePrefix === replacement.timePrefix) return []
     remove.add(row.id)
     if (replacement && !restoredIds.has(replacement.id)) remove.add(replacement.id)
     return [{ ...row, position: before.line(index + 1).from }]
@@ -130,20 +143,103 @@ export function editorTaskLines(state: EditorState): EditorTaskLine[] {
   return state.field(taskAttributeRows).map((row, index) => ({ ...row, body: state.doc.line(index + 1).text }))
 }
 
+export function selectedTaskLineNumbers({ doc, selection }: EditorState): number[] {
+  const numbers = new Set<number>()
+  for (const { from, to } of selection.ranges) {
+    const first = doc.lineAt(from).number
+    const last = doc.lineAt(Math.max(from, to - 1)).number
+    for (let number = first; number <= last; number++) numbers.add(number)
+  }
+  return [...numbers].sort((a, b) => a - b)
+}
+
 export function editorTaskLineText(state: EditorState, line: Line): string {
   if (classifyDocumentLines(state.doc.toString())[line.number - 1] !== 'content') return line.text
   const row = state.field(taskAttributeRows)[line.number - 1]
-  return serializeTaskLine(line.text, row.attributes)
+  return serializeEditorTaskLine({ ...row, body: line.text })
 }
 
-export function editorTaskText(state: EditorState): string {
-  return editorTaskRowsText(editorTaskLines(state))
+export function editorTaskText(state: EditorState, serialize = serializeTaskLine): string {
+  return editorTaskRowsText(editorTaskLines(state), serialize)
+}
+
+export function serializeEditorTaskLine(row: Omit<EditorTaskLine, 'id'>, serialize = serializeTaskLine): string {
+  return serialize(withTaskTimePrefix(row.body, row.timePrefix), row.attributes)
+}
+
+export function splitEditorTaskLine(line: string): Omit<EditorTaskLine, 'id'> {
+  const parsed = splitTaskAttributes(line)
+  const offset = parseTaskLine(parsed.body).date ? taskDateOffset(parsed.body) : 0
+  if (!offset) return parsed
+  return { ...parsed, body: parsed.body.slice(offset), timePrefix: parsed.body.slice(0, offset) }
+}
+
+export const compactPastedTaskTimes = EditorState.transactionFilter.of((transaction) => {
+  if (!transaction.docChanged || !transaction.isUserEvent('input.paste') ||
+    transaction.effects.some((effect) => effect.is(patchRows) || effect.is(resetRows))) return transaction
+
+  const doc = transaction.newDoc
+  const kinds = classifyDocumentLines(doc.toString())
+  const prefixes = new Map<number, { line: Line; text: string; replacesLine: boolean }>()
+  transaction.changes.iterChanges((_from, _to, from, to) => {
+    const last = doc.lineAt(to).number
+    for (let number = doc.lineAt(from).number; number <= last; number++) {
+      const line = doc.line(number)
+      if (kinds[number - 1] !== 'content' || line.from < from || line.from >= to) continue
+      const offset = taskDateOffset(line.text)
+      if (offset && line.from + offset <= to && parseTaskLine(line.text).date) {
+        prefixes.set(number, { line, text: line.text.slice(0, offset), replacesLine: to >= line.to })
+      }
+    }
+  })
+  if (!prefixes.size) return transaction
+
+  const rows = transaction.state.field(taskAttributeRows)
+  const changes = []
+  const positions: PositionedRow[] = []
+  let removed = 0
+  for (const { line, text, replacesLine } of prefixes.values()) {
+    const row = rows[line.number - 1]
+    const timePrefix = replacesLine || text.trim() ? text : row.timePrefix ?? text
+    positions.push({ ...row, timePrefix, position: line.from - removed })
+    changes.push({ from: line.from, to: line.from + text.length })
+    removed += text.length
+  }
+  return [transaction, { changes, effects: patchRows.of({ positions, remove: [] }), sequential: true }]
+})
+
+export function toggleSelectedTaskTimes(state: EditorState, now?: string) {
+  const rows = editorTaskLines(state)
+  const kinds = classifyDocumentLines(state.doc.toString())
+  const effects: StateEffect<TaskRowEdit>[] = []
+  const recurring: EditorTaskLine[] = []
+  let changedBody = false
+  for (const number of selectedTaskLineNumbers(state)) {
+    const index = number - 1
+    if (kinds[index] !== 'content') continue
+    const row = rows[index]
+    const text = serializeEditorTaskLine(row)
+    const result = toggleTaskStartEndLineWithNext(text, now)
+    if (result.line === text && !result.nextLine) continue
+    const { timePrefix } = splitEditorTaskLine(result.line)
+    effects.push(editTaskRow.of({ id: row.id, time: { from: row.timePrefix, to: timePrefix } }))
+    if (result.nextLine) recurring.push(...parseEditorTaskLines(result.nextLine))
+
+    const offset = taskDateOffset(row.body)
+    if (offset) {
+      rows[index] = { ...row, body: row.body.slice(offset) }
+      changedBody = true
+    }
+  }
+  if (!effects.length) return undefined
+  const replacement = changedBody || recurring.length ? replaceEditorTaskLines(state, rows.concat(recurring)) : {}
+  return state.update(replacement, { effects, annotations: isolateHistory.of('full') })
 }
 
 export function editorTaskRowsText(rows: readonly EditorTaskLine[], serialize = serializeTaskLine): string {
   const kinds = classifyDocumentLines(rows.map((row) => row.body).join('\n'))
   return rows.map((row, index) => kinds[index] === 'content'
-    ? serialize(row.body, row.attributes)
+    ? serializeEditorTaskLine(row, serialize)
     : joinTaskAttributes(row.body, row.attributes)).join('\n')
 }
 
@@ -151,7 +247,7 @@ export function parseEditorTaskLines(text: string): EditorTaskLine[] {
   const normalized = text.replace(/\r\n?/g, '\n')
   const kinds = classifyDocumentLines(normalized)
   return normalized.split('\n').map((line, index) => {
-    const parsed = kinds[index] === 'content' ? splitTaskAttributes(line) : { body: line, attributes: [] }
+    const parsed = kinds[index] === 'content' ? splitEditorTaskLine(line) : { body: line, attributes: [] }
     return { ...parsed, id: newTaskId() }
   })
 }
@@ -167,7 +263,7 @@ export function reconcileEditorTaskLines(
   const kinds = classifyDocumentLines(rows.map(({ body }) => body).join('\n'))
   for (const [number, row] of rows.entries()) {
     const content = kinds[number] === 'content'
-    const full = content ? (normalizeLine ? serializeDraftTaskLine : serializeTaskLine)(row.body, row.attributes) : row.body
+    const full = content ? serializeEditorTaskLine(row, normalizeLine ? serializeDraftTaskLine : serializeTaskLine) : row.body
     const key = content && normalizeLine ? normalizeLine(full) : full
     const candidates = index.get(key) ?? []
     candidates.push(row)
@@ -176,7 +272,7 @@ export function reconcileEditorTaskLines(
   const next = parseEditorTaskLines(text)
   const nextKinds = classifyDocumentLines(next.map(({ body }) => body).join('\n'))
   return next.map((row, number) => {
-    const key = nextKinds[number] === 'content' ? serializeTaskLine(row.body, row.attributes) : row.body
+    const key = nextKinds[number] === 'content' ? serializeEditorTaskLine(row) : row.body
     const match = index.get(key)?.shift()
     return match ? { ...row, id: match.id } : row
   })

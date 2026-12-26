@@ -5,6 +5,7 @@ import {
   parseTaskLine,
   remainingTaskEstimateMinutes,
   taskAttributeTokens,
+  withTaskTimePrefix,
 } from './editaskText'
 import { isSeparatorLine } from './separatorLine'
 import { serializeDraftTaskLine, splitTaskAttributes } from './taskAttributes'
@@ -23,15 +24,15 @@ export type SelectedWorkForecast = {
 }
 
 export function buildSelectedWorkForecast(
-  rows: readonly { body: string; attributes: readonly string[] }[],
+  rows: readonly { body: string; attributes: readonly string[]; timePrefix?: string }[],
   now = new Date(),
 ): SelectedWorkForecast {
   const tasks: ForecastTask[] = []
   let totalMinutes = 0
 
-  for (const { body, attributes } of rows) {
+  for (const { body, attributes, timePrefix } of rows) {
     if (isSeparatorLine(body)) continue
-    const line = serializeDraftTaskLine(body, attributes)
+    const line = serializeDraftTaskLine(withTaskTimePrefix(body, timePrefix), attributes)
     const task = parseTaskLine(line)
     if (!task.date || task.end) continue
     const name = parseTaskLine(splitTaskAttributes(line).body).desc

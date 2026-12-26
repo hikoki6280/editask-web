@@ -1,6 +1,6 @@
 import { classifyDocumentLines } from './documentStructure'
 
-export type PendingTaskMove = { destination: string; line: string; id?: number }
+export type PendingTaskMove = { destination: string; line: string; id: number }
 
 export function parseTaskMoveLine(line: string) {
   const text = line.trim()
@@ -24,15 +24,18 @@ export function taskMoveRoutes(text: string): Map<string, string> {
   return routes
 }
 
+export function taskAppendIndex(lines: readonly string[]): number {
+  const kinds = classifyDocumentLines(lines.join('\n'))
+  const delimiters = kinds.flatMap((kind, index) => kind === 'memoDelimiter' ? [index] : [])
+  // Insert before an unfinished memo so the moved lines remain tasks.
+  return delimiters.length % 2 === 1
+    ? delimiters[delimiters.length - 1]
+    : lines.length - Number(lines.at(-1) === '')
+}
+
 export function appendMovedTasks(content: string, lines: string[]): string {
   const newline = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n'
   const sourceLines = content.split(/\r\n|\r|\n/)
-  const kinds = classifyDocumentLines(sourceLines.join('\n'))
-  const delimiters = kinds.flatMap((kind, index) => kind === 'memoDelimiter' ? [index] : [])
-  // Insert before an unfinished memo so the moved lines remain tasks.
-  const insertAt = delimiters.length % 2 === 1
-    ? delimiters[delimiters.length - 1]
-    : sourceLines.length - Number(sourceLines.at(-1) === '')
-  sourceLines.splice(insertAt, 0, ...lines)
-  return sourceLines.join(newline)
+  const index = taskAppendIndex(sourceLines)
+  return sourceLines.slice(0, index).concat(lines, sourceLines.slice(index)).join(newline)
 }

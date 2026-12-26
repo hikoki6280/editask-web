@@ -1,6 +1,10 @@
 import { classifyDocumentLines } from './documentStructure'
-import { addDays, parseTaskLine, taskAttributeTokens } from './editaskText'
+import { addDays, formatTaskTimePrefix, isSingleFileRef, parseTaskLine, taskAttributeTokens, taskDateOffset } from './editaskText'
 import { findHttpUrls } from './httpUrls'
+
+function isInlineRef({ name, value }: { name: string; value: string }): boolean {
+  return name === 'ref' && isSingleFileRef(value)
+}
 
 export function splitTaskAttributes(line: string, draft = false): { body: string; attributes: readonly string[] } {
   const task = parseTaskLine(line)
@@ -8,7 +12,7 @@ export function splitTaskAttributes(line: string, draft = false): { body: string
 
   const start = line.lastIndexOf(task.desc)
   const tokens = taskAttributeTokens(task.desc).filter((token) =>
-    !draft || (!token.escapes && isValidAttributeValue(token.name, token.value)))
+    !isInlineRef(token) && (!draft || (!token.escapes && isValidAttributeValue(token.name, token.value))))
   const attributes = tokens.filter((token) => !token.escapes).map((token) => token.text)
   let body = line
   for (const token of tokens.reverse()) {
@@ -34,11 +38,18 @@ export function serializeTaskLine(body: string, attributes: readonly string[]): 
   if (task.date && task.desc) {
     const start = text.lastIndexOf(task.desc)
     for (const token of taskAttributeTokens(task.desc).reverse()) {
+      if (isInlineRef(token)) continue
       const position = start + token.from
       text = text.slice(0, position) + '\\' + text.slice(position)
     }
   }
   return joinTaskAttributes(text, attributes)
+}
+
+export function serializeTaskLineWithTimeColumns(body: string, attributes: readonly string[]): string {
+  const line = serializeTaskLine(body, attributes)
+  const { date, start, end } = parseTaskLine(line)
+  return date ? formatTaskTimePrefix(start, end) + line.slice(taskDateOffset(line)) : line
 }
 
 export function joinTaskAttributes(body: string, attributes: readonly string[]): string {
@@ -107,4 +118,33 @@ export function pushTaskAttributes(current: readonly string[], input: string): r
     if (value) next.splice(existing < 0 ? next.length : existing, 0, `${key}:${value}`)
   }
   return next.length === current.length && next.every((token, index) => token === current[index]) ? current : next
+}
+
+export function pushTaskLineAttributes(body: string, attributes: readonly string[], input: string) {
+  const inlineRefs = taskAttributeTokens(body).filter((token) => !token.escapes && isInlineRef(token))
+  const current = [...inlineRefs.map(({ text }) => text), ...attributes]
+  const next = pushTaskAttributes(current, input)
+  if (next === current) return { body, attributes }
+
+  const inline = next.filter((token) => isInlineRef({
+    name: matchTaskAttributeName(token),
+    value: token.slice(token.indexOf(':') + 1),
+  }))
+  const compact = next.filter((token) => !inline.includes(token))
+  if (inline.length === inlineRefs.length && inline.every((text, index) => text === inlineRefs[index].text)) {
+    return { body, attributes: compact }
+  }
+
+  for (let index = inlineRefs.length - 1; index >= 0; index--) {
+    const { from, to } = inlineRefs[index]
+    const replacement = inline[index]
+    if (replacement) {
+      body = body.slice(0, from) + replacement + body.slice(to)
+    } else {
+      const right = body.slice(to).trimStart()
+      body = `${body.slice(0, from).trimEnd()}${right ? ` ${right}` : ''}`
+    }
+  }
+  if (!inlineRefs.length && inline.length) body = joinTaskAttributes(body, inline)
+  return { body, attributes: compact }
 }
