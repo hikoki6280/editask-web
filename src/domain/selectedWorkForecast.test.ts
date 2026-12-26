@@ -23,8 +23,8 @@ describe('buildSelectedWorkForecast', () => {
 
   it('uses remaining time and prevents overruns from reducing the total', () => {
     const forecast = buildSelectedWorkForecast([
-      { body: '23:50 2026/12/25 金 進行中', attributes: ['m:20'] },
-      { body: '23:40 2026/12/25 金 超過', attributes: ['m:5'] },
+      { body: '2026/12/25 金 進行中', attributes: ['m:20'], timePrefix: '23:50       ' },
+      { body: '2026/12/25 金 超過', attributes: ['m:5'], timePrefix: '23:40       ' },
       { body: '2026/12/25 金 入力途中 m:bad', attributes: [] },
     ], new Date('2026-12-25T14:58:00Z'))
     expect(forecast.totalMinutes).toBe(12)

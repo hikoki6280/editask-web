@@ -4,6 +4,7 @@ import { isMemoDelimiter, type DocumentLineKind } from '../domain/documentStruct
 import {
   formatDateWithWeekday,
   isCompletedTaskLine,
+  isSingleFileRef,
   isStartedTaskLine,
   isUrlRef,
   nextRecurringDate,
@@ -12,18 +13,21 @@ import {
   parseRecurrenceWeekdays,
   taskAttributeTokens,
   taskDisplaySection,
+  withTaskTimePrefix,
 } from '../domain/editaskText'
 import { findHttpUrls } from '../domain/httpUrls'
 import { isSeparatorLine } from '../domain/separatorLine'
 import { parseTaskMoveLine } from '../domain/taskMove'
 import { matchesViewSelector, parseViewRef } from '../domain/viewRef'
 import { taskAttributeIcons, type TaskAttributeDetails } from './taskAttributeIcons'
+import { taskAttributeRows, type EditorTaskRow } from './taskAttributeState'
 
 const attrMark = Decoration.mark({ class: 'cm-editask-attr' })
 const invalidAttrMark = Decoration.mark({ class: 'cm-editask-invalid-attr' })
 const overdueAttrMark = Decoration.mark({ class: 'cm-editask-overdue-attr' })
 const criticalOverdueAttrMark = Decoration.mark({ class: 'cm-editask-overdue-critical-attr' })
 const refMark = Decoration.mark({ class: 'cm-editask-ref' })
+const fileRefPrefixMark = Decoration.mark({ class: 'cm-editask-file-ref-prefix' })
 const refUrlMark = Decoration.mark({ class: 'cm-editask-ref-url' })
 const missingRefMark = Decoration.mark({ class: 'cm-editask-missing-ref' })
 const separatorLine = Decoration.line({ class: 'cm-editask-separator' })
@@ -123,7 +127,7 @@ function addLineDecorations(
   }
 }
 
-function automaticSectionStarts(doc: Text, lineKinds: DocumentLineKind[]): Set<number> {
+function automaticSectionStarts(doc: Text, lineKinds: DocumentLineKind[], rows?: readonly EditorTaskRow[]): Set<number> {
   const starts = new Set<number>()
   let previousSection: ReturnType<typeof taskDisplaySection> | undefined
   for (let lineNumber = 1; lineNumber <= doc.lines; lineNumber += 1) {
@@ -131,7 +135,7 @@ function automaticSectionStarts(doc: Text, lineKinds: DocumentLineKind[]): Set<n
       previousSection = undefined
       continue
     }
-    const section = taskDisplaySection(doc.line(lineNumber).text)
+    const section = taskDisplaySection(withTaskTimePrefix(doc.line(lineNumber).text, rows?.[lineNumber - 1].timePrefix))
     if (!section) {
       previousSection = undefined
       continue
@@ -170,6 +174,11 @@ function addFileRefDecorations(
   fileNames: ReadonlySet<string> | undefined,
 ) {
   const valueFrom = from + key.length + 1
+  if (isSingleFileRef(value)) {
+    decorations.push({ from, to: valueFrom, decoration: fileRefPrefixMark })
+    addRefDecoration(decorations, valueFrom, valueFrom + value.length, normalizedSelector(value), fileNames)
+    return
+  }
   if (value.startsWith('{') && value.endsWith('}')) {
     decorations.push({ from, to: valueFrom, decoration: refMark })
     let offset = 1
@@ -253,14 +262,16 @@ function addInlineDecorations(
 function buildDecorations(view: EditorView, fileNames: ReadonlySet<string> | undefined): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>()
   const lineKinds = view.state.field(documentLineKindsField)
-  const sectionStarts = automaticSectionStarts(view.state.doc, lineKinds)
+  const rows = view.state.field(taskAttributeRows, false)
+  const sectionStarts = automaticSectionStarts(view.state.doc, lineKinds, rows)
 
   for (const range of view.visibleRanges) {
     let line = view.state.doc.lineAt(range.from)
     while (line.from <= range.to) {
       const lineText = line.text
       const kind = lineKinds[line.number - 1] ?? 'content'
-      addLineDecorations(builder, line.from, lineText, kind, sectionStarts.has(line.number))
+      const taskText = kind === 'content' ? withTaskTimePrefix(lineText, rows?.[line.number - 1].timePrefix) : lineText
+      addLineDecorations(builder, line.from, taskText, kind, sectionStarts.has(line.number))
       addInlineDecorations(builder, line.from, lineText, kind, fileNames)
 
       if (line.to >= range.to || line.number >= view.state.doc.lines) break
@@ -298,7 +309,8 @@ function createEditaskHighlight(fileNames: ReadonlySet<string> | undefined, comp
       }
 
       update(update: ViewUpdate) {
-        if (update.docChanged || update.viewportChanged) {
+        if (update.docChanged || update.viewportChanged ||
+          update.startState.field(taskAttributeRows, false) !== update.state.field(taskAttributeRows, false)) {
           this.decorations = buildDecorations(update.view, fileNames)
         }
       }

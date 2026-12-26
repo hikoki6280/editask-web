@@ -4,6 +4,7 @@ import {
   collectFileRefs,
   formatEstimateMinutes,
   formatWorkForecast,
+  getRefValueFromLine,
   isCompletedTaskLine,
   isStartedTaskLine,
   nextRecurringDate,
@@ -168,11 +169,21 @@ describe('taskDisplaySection', () => {
   })
 })
 
+describe('getRefValueFromLine', () => {
+  it('opens the reference at the cursor and skips escaped references and URL contents', () => {
+    const line = 'Open \\r:literal https://example.com/r:guide r:週次レビュー then ref:next'
+    expect(getRefValueFromLine(line)).toBe('週次レビュー')
+    expect(getRefValueFromLine(line, line.indexOf('next'))).toBe('next')
+    expect(getRefValueFromLine(line, line.indexOf('literal'))).toBeUndefined()
+    expect(getRefValueFromLine(line, line.indexOf('guide'))).toBeUndefined()
+  })
+})
+
 describe('collectFileRefs', () => {
   it('collects local refs and excludes URLs and memo blocks', () => {
     const refs = collectFileRefs(
       [
-        '            2026/06/26 task r:projectA',
+        '            2026/06/26 task r:projectA ref:https://example.com',
         '            2026/06/26 task ref:projectB.txt',
         '            2026/06/26 task ref:https://example.com',
         '"""',
@@ -186,13 +197,14 @@ describe('collectFileRefs', () => {
 })
 
 describe('aggregateTaskLines', () => {
-  it('sorts overdue tasks by their actual day count across sources', () => {
+  it('sorts tasks across sources lexically without using the overdue attribute', () => {
     const tasks = aggregateTaskLines([
-      { name: 'a', content: `2026/06/26 ${FRI} alpha overdue:3` },
-      { name: 'b', content: `2026/06/26 ${FRI} beta overdue:10` },
+      { name: 'a', content: `2026/06/26 ${FRI} alpha details overdue:10` },
+      { name: 'b', content: `2026/06/26 ${FRI} alpha overdue:3` },
+      { name: 'c', content: `2026/06/26 ${FRI} beta` },
     ], { year: 2026, month: 6, day: 26 })
 
-    expect(tasks.map(({ source }) => source)).toEqual(['b', 'a'])
+    expect(tasks.map(({ source }) => source)).toEqual(['b', 'a', 'c'])
   })
 
   it('sorts today\'s done tasks, todos, then older done tasks and preserves their source', () => {
@@ -269,24 +281,24 @@ describe('normalizeDocumentText', () => {
     expect(normalizeDocumentText(input, today)).toBe(`            ${input}`)
   })
 
-  it('promotes overdue todos and sorts them by descending overdue days', () => {
+  it('promotes overdue todos and sorts them lexically with other todos', () => {
     const normalized = normalizeDocumentText(
       [
         `            2026/06/25 ${THU} yellow`,
         `            2026/06/23 ${TUE} red`,
         `            2026/06/26 ${FRI} z overdue:10`,
-        `            2026/06/26 ${FRI} z m: overdue:2`,
+        `            2026/06/26 ${FRI} red details`,
         `            2026/06/26 ${FRI} normal`,
       ].join('\n'),
       { year: 2026, month: 6, day: 26 },
     )
 
     expect(normalized.split('\n')).toEqual([
-      `            2026/06/26 ${FRI} z overdue:10`,
-      `            2026/06/26 ${FRI} red overdue:3`,
-      `            2026/06/26 ${FRI} z m: overdue:2`,
-      `            2026/06/26 ${FRI} yellow overdue:1`,
       `            2026/06/26 ${FRI} normal`,
+      `            2026/06/26 ${FRI} red overdue:3`,
+      `            2026/06/26 ${FRI} red details`,
+      `            2026/06/26 ${FRI} yellow overdue:1`,
+      `            2026/06/26 ${FRI} z overdue:10`,
     ])
   })
 

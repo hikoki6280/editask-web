@@ -898,9 +898,14 @@
   color: #4d5bd1;
 }
 
+.cm-editask-ref,
 .cm-editask-ref-url {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.cm-editask-file-ref-prefix {
+  color: #687385;
 }
 
 .cm-editask-missing-ref {

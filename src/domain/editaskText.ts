@@ -267,19 +267,26 @@ export function taskDateOffset(line: string): number {
   return LINE_RE.exec(line)?.groups?.prefix.length ?? 0
 }
 
+export function formatTaskTimePrefix(start?: string, end?: string): string {
+  return `${(start ?? (end ? '-' : '')).padEnd(5, ' ')} ${(end ?? '').padEnd(5, ' ')} `
+}
+
+export function withTaskTimePrefix(line: string, prefix?: string): string {
+  if (!prefix) return line
+  const fields = LINE_RE.exec(line)?.groups
+  return fields && !fields.start && !fields.end && parseDate(fields.date) ? prefix + line : line
+}
+
 export function formatTaskLine(task: Task): string {
   if (task.raw !== undefined) return task.raw
 
-  const se =
-    task.start || task.end
-      ? `${(task.start ?? '').padEnd(5, ' ')} ${(task.end ?? '').padEnd(5, ' ')}`
-      : '           '
-  const parts = [se]
+  const parts = []
   if (task.date) parts.push(formatDate(task.date))
   if (task.dow) parts.push(task.dow)
   const desc = task.desc.trim()
   if (desc) parts.push(desc)
-  return parts.filter((part) => part !== '').join(' ')
+  const times = formatTaskTimePrefix(task.start, task.end)
+  return parts.length ? times + parts.join(' ') : times.slice(0, -1)
 }
 
 export type TaskDisplaySection = 'todayDone' | 'todayTodo' | 'futureTodo' | 'pastDone'
@@ -386,20 +393,20 @@ function daysBetween(from: DateOnly, to: DateOnly): number {
   return Math.max(0, Math.floor((toDate(to).getTime() - toDate(from).getTime()) / 86_400_000))
 }
 
-function withOverdue(task: Task, overdue: number | undefined): Task {
-  let desc = task.desc
+function descriptionWithoutOverdue(desc: string): string {
+  if (!desc.includes('overdue:')) return desc.trim()
   for (const token of taskAttributeTokens(desc).reverse()) {
     if (token.name === 'overdue' && !token.escapes) {
       desc = desc.slice(0, token.from).trimEnd() + desc.slice(token.to)
     }
   }
-  desc = desc.trim()
-  const nextDesc = overdue === undefined ? desc : `${desc}${desc ? ' ' : ''}overdue:${overdue}`
-  return { ...task, desc: nextDesc, attrs: { ...task.attrs, overdue } }
+  return desc.trim()
 }
 
-function compareOverdue(a: Task, b: Task): number {
-  return (b.attrs.overdue ?? 0) - (a.attrs.overdue ?? 0)
+function withOverdue(task: Task, overdue: number | undefined): Task {
+  const desc = descriptionWithoutOverdue(task.desc)
+  const nextDesc = overdue === undefined ? desc : `${desc}${desc ? ' ' : ''}overdue:${overdue}`
+  return { ...task, desc: nextDesc, attrs: { ...task.attrs, overdue } }
 }
 
 function sortTasks(tasks: Task[], today = todayJst()): Task[] {
@@ -433,7 +440,11 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
   })
 
   return normalizedDone
-    .map((task, index) => ({ task, index }))
+    .map((task, index) => ({
+      task,
+      index,
+      sortText: task.raw === undefined ? descriptionWithoutOverdue(task.desc) : task.desc.trim(),
+    }))
     .sort((a, b) => {
       const sectionA = classifySection(a.task.date, today)
       const sectionB = classifySection(b.task.date, today)
@@ -443,16 +454,11 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
       const innerB = sectionB === 0 && b.task.end ? 0 : sectionB === 0 ? 1 : 0
       if (innerA !== innerB) return innerA - innerB
 
-      if (sectionA === 0 && !a.task.end && !b.task.end) {
-        const overdueCompare = compareOverdue(a.task, b.task)
-        if (overdueCompare !== 0) return overdueCompare
-      }
-
       const dateA = dateOrdinal(a.task.date)
       const dateB = dateOrdinal(b.task.date)
       if (dateA !== dateB) return dateA - dateB
 
-      const descCompare = a.task.desc.trim().localeCompare(b.task.desc.trim(), 'ja')
+      const descCompare = a.sortText.localeCompare(b.sortText, 'ja')
       if (descCompare !== 0) return descCompare
       return a.index - b.index
     })
@@ -661,20 +667,25 @@ export function normalizeDocumentText(text: string, today = todayJst()): string 
     .join('')
 }
 
-export function getRefValueFromLine(line: string): string | undefined {
-  const match = /\b(?:ref|r):(?<val>\S*)/.exec(line)
-  return match?.groups?.val
+export function getRefValueFromLine(line: string, offset?: number): string | undefined {
+  return taskAttributeTokens(line).find(({ name, escapes, from, to }) =>
+    name === 'ref' && !escapes && (offset === undefined || (from <= offset && offset < to)),
+  )?.value
 }
 
 export function isUrlRef(value: string): boolean {
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value.trim())
 }
 
+export function isSingleFileRef(value: string): boolean {
+  return Boolean(value) && !isUrlRef(value) && !parseViewRef(value)
+}
+
 export function aggregateTaskLines(
   files: Array<{ name: string; content: string }>,
   today = todayJst(),
 ): SourcedTaskLine[] {
-  const tasks: Array<SourcedTaskLine & { task: Task }> = []
+  const tasks: Array<SourcedTaskLine & { task: Task; sortText: string }> = []
   for (const file of files) {
     const lines = file.content.split(/\r\n|\n|\r/)
     const lineKinds = classifyDocumentLines(file.content)
@@ -689,7 +700,10 @@ export function aggregateTaskLines(
       ) {
         continue
       }
-      tasks.push({ line: formatTaskLine(task), source: file.name, sourceLineNumber: index + 1, task })
+      tasks.push({
+        line: formatTaskLine(task), source: file.name, sourceLineNumber: index + 1, task,
+        sortText: descriptionWithoutOverdue(task.desc),
+      })
     }
   }
 
@@ -705,13 +719,9 @@ export function aggregateTaskLines(
       }
       const sectionCompare = section(a.task) - section(b.task)
       if (sectionCompare !== 0) return sectionCompare
-      if (!a.task.end && !b.task.end) {
-        const overdueCompare = compareOverdue(a.task, b.task)
-        if (overdueCompare !== 0) return overdueCompare
-      }
       const dateCompare = compareDate(a.task.date!, b.task.date!)
       if (dateCompare !== 0) return dateCompare
-      const descCompare = a.task.desc.trim().localeCompare(b.task.desc.trim(), 'ja')
+      const descCompare = a.sortText.localeCompare(b.sortText, 'ja')
       if (descCompare !== 0) return descCompare
       return a.source.localeCompare(b.source, 'ja')
     })
@@ -723,11 +733,14 @@ export function collectFileRefs(text: string): Set<string> {
   for (const region of splitDocumentRegions(text)) {
     if (region.kind === 'memo') continue
     for (const line of region.text.split(/\r?\n/)) {
-      const ref = parseTaskLine(line).attrs.ref
-      if (!ref || isUrlRef(ref)) continue
-      const selectors = parseViewRef(ref)
-      if (selectors) selectors.forEach((selector) => refs.add(selector))
-      else refs.add(ref.replace(/\.txt$/i, '') || 'main')
+      const task = parseTaskLine(line)
+      if (!task.date) continue
+      for (const { name, value, escapes } of taskAttributeTokens(task.desc)) {
+        if (name !== 'ref' || escapes || isUrlRef(value)) continue
+        const selectors = parseViewRef(value)
+        if (selectors) selectors.forEach((selector) => refs.add(selector))
+        else refs.add(value.replace(/\.txt$/i, '') || 'main')
+      }
     }
   }
   return refs

@@ -10,9 +10,9 @@ import { classifyDocumentLines, isMemoDelimiter } from './domain/documentStructu
 import { sameDocumentContent } from './domain/documentComparison'
 import { findHttpUrls } from './domain/httpUrls'
 import { isSeparatorLine } from './domain/separatorLine'
-import { appendMovedTasks, taskMoveRoutes, type PendingTaskMove } from './domain/taskMove'
+import { appendMovedTasks, taskAppendIndex, taskMoveRoutes, type PendingTaskMove } from './domain/taskMove'
 import {
-  canonicalTaskText, matchTaskAttributeName, pushTaskAttributes, serializeDraftTaskLine, serializeTaskLine, splitTaskAttributes,
+  canonicalTaskText, matchTaskAttributeName, pushTaskLineAttributes, serializeDraftTaskLine, serializeTaskLineWithTimeColumns,
 } from './domain/taskAttributes'
 import {
   aggregateTaskLines,
@@ -20,6 +20,7 @@ import {
   formatTaskLine,
   getRefValueFromLine,
   formatWorkForecast,
+  isSingleFileRef,
   isUrlRef,
   normalizeDocumentText,
   parseTaskLine,
@@ -32,24 +33,32 @@ import {
   type Task,
 } from './domain/editaskText'
 import { editaskHighlightExtensions } from './editor/editaskExtensions'
-import { isAtTaskLineStart, type TaskAttributeDetails } from './editor/taskAttributeIcons'
+import type { TaskAttributeDetails } from './editor/taskAttributeIcons'
 import {
-  applyAttributeEdits,
+  applyTaskRowEdit,
+  compactPastedTaskTimes,
   createEditorTaskId,
+  editTaskRow,
   editorTaskLines,
   editorTaskLineText,
   editorTaskRowsText,
   editorTaskText,
   parseEditorTaskLines,
-  pushRowAttributes,
   reconcileEditorTaskLines,
   replaceEditorTaskLines,
   replaceTaskText,
+  selectedTaskLineNumbers,
+  serializeEditorTaskLine,
+  splitEditorTaskLine,
   taskAttributeHistory,
   taskAttributeRows,
+  toggleSelectedTaskTimes,
   type EditorTaskLine,
 } from './editor/taskAttributeState'
-import { moveTaskTransaction, taskMoveEffect, taskMoveHistory, type TaskMoveAction } from './editor/taskMoveHistory'
+import {
+  moveSelectedTasksTransaction, restoreMovedTaskRows, taskMoveEffect, taskMoveHistory,
+  type RestoredTaskRow, type TaskMoveAction,
+} from './editor/taskMoveHistory'
 import { sourceGutter } from './editor/sourceGutter'
 import { buildFileQuickSearchCandidates, quickSearchFiles } from './domain/fileQuickSearch'
 import { db, firebaseEnabled } from './firebase/client'
@@ -106,14 +115,18 @@ type RenderVirtualTasksOptions = {
 const virtualDocumentChange = Annotation.define<boolean>()
 const LINE_CLIPBOARD_MIME = 'application/x-editask-line'
 
+function taskRowMatchesQuery(row: EditorTaskLine, query: string): boolean {
+  return row.body.includes(query) || row.attributes.join(' ').includes(query) ||
+    serializeEditorTaskLine(row).includes(query)
+}
+
 function partitionTaskRows(rows: EditorTaskLine[], query: string) {
   const visibleRows: EditorTaskLine[] = []
   const parkedRows: EditorTaskLine[] = []
   const kinds = classifyDocumentLines(rows.map((row) => row.body).join('\n'))
   rows.forEach((row, index) => {
     if (!query || (kinds[index] === 'content' && (
-      isSeparatorLine(row.body) || row.body.includes(query) || row.attributes.join(' ').includes(query) ||
-      serializeTaskLine(row.body, row.attributes).includes(query)
+      isSeparatorLine(row.body) || taskRowMatchesQuery(row, query)
     ))) visibleRows.push(row)
     else parkedRows.push(row)
   })
@@ -267,7 +280,7 @@ function weekdayForDate(date: DateOnly): Exclude<Task['dow'], undefined> {
 }
 
 function newTaskPrefix(date: DateOnly, dow: Task['dow'], filterQuery: string, followingText = ''): string {
-  const prefix = `${formatTaskLine({ date, dow, desc: '', attrs: {} })} `
+  const prefix = `${formatTaskLine({ date, dow, desc: '', attrs: {} }).trimStart()} `
   if (!filterQuery || `${prefix}${followingText}`.includes(filterQuery)) return prefix
   return `${prefix}${filterQuery} `
 }
@@ -634,7 +647,7 @@ function EditorApp() {
     )
   }, [setFileSaveState])
 
-  const moveCurrentTask = useCallback((view: EditorView, key: string): boolean => {
+  const moveSelectedTasks = useCallback((view: EditorView, key: string): boolean => {
     if (viewOnlyRef.current) return false
     const destination = taskMoveRoutes(currentEditorFullText()).get(key)
     if (!destination) return false
@@ -646,82 +659,70 @@ function EditorApp() {
       setMoveNotice('移動先に別のファイルを指定してください。')
       return true
     }
-    const { main } = view.state.selection
-    const line = view.state.doc.lineAt(main.head)
-    if (!line.text.trim() || isSeparatorLine(line.text) || isMemoLineAt(view, main.head)) {
-      setMoveNotice('移動するタスク行にカーソルを置いてください。')
+    const transaction = moveSelectedTasksTransaction(view.state, destination)
+    if (!transaction) {
+      setMoveNotice('移動するタスク行を選択するか、カーソルを置いてください。')
       return true
     }
 
-    view.dispatch(moveTaskTransaction(view.state, {
-      destination, line: editorTaskLineText(view.state, line), id: view.state.field(taskAttributeRows)[line.number - 1].id,
-    }, line.from))
+    view.dispatch(transaction)
     return true
   }, [currentEditorFullText])
 
-  const applyTaskMove = useCallback((view: EditorView, effect: TaskMoveAction) => {
-    const { move, remove, position } = effect
-    const doc = view.state.doc
-    const nearby = doc.lineAt(Math.min(position, doc.length))
+  const applyTaskMove = useCallback((view: EditorView, { entries, remove }: TaskMoveAction) => {
+    const { state } = view
+    const moves = entries.map(({ move }) => move)
     const annotations = Transaction.addToHistory.of(false)
-    const finished = finishedMovesRef.current.has(move)
-
     if (remove) {
-      const rows = editorTaskLines(view.state)
-      const kinds = classifyDocumentLines(doc.toString())
-      const index = rows.findIndex((row, index) => kinds[index] === 'content' && row.id === move.id)
-      if (index < 0) {
-        // A filter can hide a restored line before the user redoes the move.
-        const parkedIndex = parkedRowsRef.current.findIndex((row) => row.id === move.id)
-        if (parkedIndex < 0) {
-          setMoveNotice('元に戻したタスク行が見つかりません。')
-          return
-        }
-        parkedRowsRef.current.splice(parkedIndex, 1)
+      const ids = new Set(moves.map(({ id }) => id))
+      const rows = editorTaskLines(state)
+      const kinds = classifyDocumentLines(state.doc.toString())
+      const isMovingRow = (row: EditorTaskLine, index: number) => kinds[index] === 'content' && ids.has(row.id)
+      const remaining = rows.filter((row, index) => !isMovingRow(row, index))
+      // A filter can hide restored rows before the user redoes the move.
+      const parked = parkedRowsRef.current.filter(({ id }) => !ids.has(id))
+      if (rows.length - remaining.length + parkedRowsRef.current.length - parked.length !== moves.length) {
+        setMoveNotice('元に戻したタスク行が見つかりません。')
+        return
       }
-      if (!finished && !pendingMovesRef.current.includes(move)) {
-        pendingMovesRef.current = [...pendingMovesRef.current, move]
+      parkedRowsRef.current = parked
+      const unfinished = moves.filter((move) => !finishedMovesRef.current.has(move))
+      const pending = new Set(pendingMovesRef.current)
+      const newlyPending = unfinished.filter((move) => !pending.has(move))
+      if (newlyPending.length) {
+        pendingMovesRef.current = pendingMovesRef.current.concat(newlyPending)
       }
-      if (index >= 0) {
-        const line = doc.line(index + 1)
-        const from = line.to < doc.length || line.number === 1 ? line.from : line.from - 1
+      const first = rows.findIndex(isMovingRow)
+      if (first >= 0) {
+        const edit = replaceEditorTaskLines(state, remaining)
+        const anchor = state.changes(edit.changes).mapPos(state.doc.line(first + 1).from, 1)
         view.dispatch({
-          changes: { from, to: Math.min(doc.length, line.to + 1) },
-          selection: { anchor: from },
+          ...edit,
+          selection: { anchor },
           scrollIntoView: true,
           annotations,
         })
       }
-      setMoveNotice(finished ? '移動元の行を再度削除しました。' : `「${move.destination}」への移動を保留しました。Ctrl+S で確定します。`)
+      setMoveNotice(unfinished.length
+        ? `「${unfinished[0].destination}」への移動を ${unfinished.length} 件保留しました。Ctrl+S で確定します。`
+        : '移動元の行を再度削除しました。')
     } else {
-      pendingMovesRef.current = pendingMovesRef.current.filter((pending) => pending !== move)
-      const row = { ...splitTaskAttributes(move.line), id: move.id ?? createEditorTaskId() }
-      if (filterActiveRef.current && !move.line.includes(filterQueryRef.current)) {
-        parkedRowsRef.current = reconcileEditorTaskLines([...parkedRowsRef.current, row],
-          appendMovedTasks(editorTaskRowsText(parkedRowsRef.current), [move.line]))
-      } else {
-        const atEnd = position >= doc.length
-        const kinds = classifyDocumentLines(doc.toString())
-        const delimitersBefore = kinds.slice(0, nearby.number - 1)
-        const beforeClosingDelimiter = !atEnd && kinds[nearby.number - 1] === 'memoDelimiter'
-        const insideMemo = kinds[nearby.number - 1] === 'memoBody' || beforeClosingDelimiter
-        const memoStart = insideMemo && delimitersBefore.filter((kind) => kind === 'memoDelimiter').length % 2 === 1
-          ? doc.line(delimitersBefore.lastIndexOf('memoDelimiter') + 1).from
-          : undefined
-        const from = memoStart ?? (atEnd ? doc.length : nearby.from)
-        const afterLastLine = memoStart === undefined && atEnd && doc.length > 0
-        const rows = editorTaskLines(view.state)
-        if (!doc.length) rows.length = 0
-        const index = afterLastLine ? rows.length : doc.lineAt(from).number - 1
-        rows.splice(index, 0, row)
-        view.dispatch(replaceEditorTaskLines(view.state, rows), {
-          sequential: true,
-          selection: { anchor: from + Number(afterLastLine) },
-          scrollIntoView: true,
-          annotations,
-        })
+      const restoring = new Set(moves)
+      pendingMovesRef.current = pendingMovesRef.current.filter((move) => !restoring.has(move))
+      const visible: RestoredTaskRow[] = []
+      const hidden: EditorTaskLine[] = []
+      for (const { move, ...position } of entries) {
+        const row = { ...splitEditorTaskLine(move.line), id: move.id }
+        if (filterActiveRef.current && !taskRowMatchesQuery(row, filterQueryRef.current)) hidden.push(row)
+        else visible.push({ row, ...position })
       }
-      setMoveNotice('タスクを移動元に戻しました。')
+      if (hidden.length) {
+        const parked = parkedRowsRef.current
+        const index = taskAppendIndex(parked.map(({ body }) => body))
+        parkedRowsRef.current = parked.slice(0, index).concat(hidden, parked.slice(index))
+      }
+      if (visible.length) view.dispatch({ ...restoreMovedTaskRows(state, visible), scrollIntoView: true, annotations })
+      setMoveNotice(`${moves.length} 件のタスクを移動元に戻しました。`)
     }
     if (saveStateRef.current !== 'saving' && saveStateRef.current !== 'conflict') {
       updateFileSaveState(currentEditorFullText())
@@ -886,13 +887,12 @@ function EditorApp() {
     const line = view.state.doc.lineAt(selectionHead)
     const column = selectionHead - line.from
     const leadingSpaces = line.text.length - line.text.trimStart().length
-    const task = parseTaskLine(line.text)
+    const row = { ...view.state.field(taskAttributeRows)[line.number - 1], body: line.text }
+    const task = parseTaskLine(serializeEditorTaskLine(row))
     const memo = findMemoRegion(view.state.doc.toString())
     return {
       lineText: line.text,
-      normalizedLineText: splitTaskAttributes(normalizeRestoreLine(serializeDraftTaskLine(
-        line.text, view.state.field(taskAttributeRows)[line.number - 1].attributes,
-      ))).body,
+      normalizedLineText: splitEditorTaskLine(normalizeRestoreLine(serializeEditorTaskLine(row, serializeDraftTaskLine))).body,
       trimmedText: line.text.trim(),
       column,
       trimmedColumn: Math.max(0, column - leadingSpaces),
@@ -952,10 +952,10 @@ function EditorApp() {
     ])
     const visible = !filterActiveRef.current ? tasks : refreshFilter
       ? tasks.filter((task) => task.line.includes(filterQueryRef.current) ||
-        splitTaskAttributes(task.line).body.includes(filterQueryRef.current))
+        splitEditorTaskLine(task.line).body.includes(filterQueryRef.current))
       : tasks.filter((task) => visibleIds.has(task.id))
     visibleViewTasksRef.current = visible
-    const rows = visible.map((task) => ({ id: task.id, ...splitTaskAttributes(task.line) }))
+    const rows = visible.map((task) => ({ id: task.id, ...splitEditorTaskLine(task.line) }))
     const targetIndex = cursorTarget
       ? visible.findIndex(
           (task) =>
@@ -1033,8 +1033,7 @@ function EditorApp() {
     const filesBeforeSave = viewFilesRef.current
     const draftLinesByFile = new Map<string, Map<number, string>>()
     for (const task of viewTasksRef.current) {
-      const { body, attributes } = splitTaskAttributes(task.line)
-      const committed = serializeDraftTaskLine(body, attributes)
+      const committed = serializeEditorTaskLine(splitEditorTaskLine(task.line), serializeDraftTaskLine)
       if (committed === task.line) continue
       const lines = draftLinesByFile.get(task.source) ?? new Map<number, string>()
       lines.set(task.sourceLineNumber, committed)
@@ -1278,7 +1277,7 @@ function EditorApp() {
     const metadata = view.state.field(taskAttributeRows)
     const rows = [...selectedLines].sort((a, b) => a - b).flatMap((number) =>
       kinds[number - 1] === 'content'
-        ? [{ body: doc.line(number).text, attributes: metadata[number - 1].attributes }]
+        ? [{ ...metadata[number - 1], body: doc.line(number).text }]
         : [],
     )
     setSelectedForecast(buildSelectedWorkForecast(rows))
@@ -1460,7 +1459,7 @@ function EditorApp() {
       cursorTarget: {
         source: lastPastedTask.source,
         sourceLineNumber: lastPastedTask.sourceLineNumber,
-        column: splitTaskAttributes(lastPastedTask.line).body.length,
+        column: splitEditorTaskLine(lastPastedTask.line).body.length,
         id: lastPastedTask.id,
       },
     })
@@ -1504,7 +1503,7 @@ function EditorApp() {
         dow: fallback.dow,
         desc: line.trim(),
         attrs: {},
-      })} `
+      }).trimStart()} `
     }
 
     const files = new Map(viewFilesRef.current)
@@ -1513,7 +1512,8 @@ function EditorApp() {
       const task = affectedTasks[index]
       const source = files.get(task.source)
       if (!source) continue
-      const line = serializeTaskLine(lineForTask(replacementLines[index], task), splitTaskAttributes(task.line).attributes)
+      const body = lineForTask(replacementLines[index], task)
+      const line = serializeEditorTaskLine({ ...splitEditorTaskLine(task.line), body })
       files.set(task.source, {
         ...source,
         content: replaceSourceTaskLine(source.content, task.sourceLineNumber, line),
@@ -1544,7 +1544,7 @@ function EditorApp() {
       if (!previousTask) break
       const source = files.get(previousTask.source)
       if (!source) break
-      const line = serializeTaskLine(lineForTask(rawLine, previousTask), [])
+      const line = serializeTaskLineWithTimeColumns(lineForTask(rawLine, previousTask), [])
       const sourceLineNumber = source.content.split(/\r\n|\n|\r/).length + 1
       files.set(previousTask.source, {
         ...source,
@@ -1578,7 +1578,7 @@ function EditorApp() {
     viewFilesRef.current = files
 
     const cursorTask = newTasks.at(-1) ?? lastExistingTask
-    const cursorLine = cursorTask ? splitTaskAttributes(updatedLines.get(cursorTask.id) ?? cursorTask.line).body : ''
+    const cursorLine = cursorTask ? splitEditorTaskLine(updatedLines.get(cursorTask.id) ?? cursorTask.line).body : ''
     const cursorColumn = Math.max(0, cursorLine.length - suffix.length)
     renderVirtualTasks(tasks, {
       refreshFilter: false,
@@ -1607,7 +1607,7 @@ function EditorApp() {
     const firstUnfilteredTask = filterActiveRef.current ? viewTasksRef.current[0] : undefined
     const currentTask = visibleTask ?? firstUnfilteredTask
     if (!currentTask) return true
-    const insertBeforeCurrent = !visibleTask || (!below && isAtTaskLineStart(view, currentLine, cursor))
+    const insertBeforeCurrent = !visibleTask || (!below && cursor === currentLine.from)
     // A new row normally belongs to the row directly above it. At the very
     // top there is no such row, so use the row immediately below instead.
     const referenceIndex = insertBeforeCurrent && currentIndex > 0 ? currentIndex - 1 : currentIndex
@@ -1615,7 +1615,7 @@ function EditorApp() {
 
     const parsed = parseTaskLine(referenceTask.line)
     if (parsed.raw !== undefined || !parsed.date) return true
-    const line = serializeTaskLine(newTaskPrefix(parsed.date, parsed.dow, filterQueryRef.current), [])
+    const line = serializeTaskLineWithTimeColumns(newTaskPrefix(parsed.date, parsed.dow, filterQueryRef.current), [])
     const source = viewFilesRef.current.get(referenceTask.source)
     if (!source) return true
 
@@ -1658,7 +1658,7 @@ function EditorApp() {
       cursorTarget: {
         source: newTask.source,
         sourceLineNumber: newTask.sourceLineNumber,
-        column: splitTaskAttributes(newTask.line).body.length,
+        column: splitEditorTaskLine(newTask.line).body.length,
         id: newTask.id,
       },
     })
@@ -1676,7 +1676,7 @@ function EditorApp() {
       return true
     }
     const currentLine = view.state.doc.lineAt(cursor)
-    const insertAtBeginning = isAtTaskLineStart(view, currentLine, cursor)
+    const insertAtBeginning = cursor === currentLine.from
     // At a line's beginning, Enter creates a row above it, so inherit from
     // that new row's actual upper neighbor. Otherwise the current row is the
     // one immediately above the newly created row.
@@ -1813,76 +1813,8 @@ function EditorApp() {
 
   const toggleCurrentLineStartEnd = useCallback((view: EditorView) => {
     if (viewOnly) return toggleViewTaskStartEnd(view)
-    if (view.state.selection.ranges.some((range) => !range.empty)) {
-      const selectionSnapshot = view.state.selection.ranges.map((range) => {
-        const positionToLineColumn = (position: number) => {
-          const line = view.state.doc.lineAt(position)
-          return { lineNumber: line.number, column: position - line.from }
-        }
-        return {
-          anchor: positionToLineColumn(range.anchor),
-          head: positionToLineColumn(range.head),
-        }
-      })
-      const lineNumbers = new Set<number>()
-      for (const range of view.state.selection.ranges) {
-        const from = Math.min(range.from, range.to)
-        const to = Math.max(range.from, range.to)
-        const firstLine = view.state.doc.lineAt(from).number
-        const lastLine = view.state.doc.lineAt(Math.max(from, to - 1)).number
-        for (let lineNumber = firstLine; lineNumber <= lastLine; lineNumber += 1) {
-          lineNumbers.add(lineNumber)
-        }
-      }
-
-      const nextLines: string[] = []
-      const changes = [...lineNumbers]
-        .sort((a, b) => a - b)
-        .flatMap((lineNumber) => {
-          const line = view.state.doc.line(lineNumber)
-          if (isMemoLineAt(view, line.from)) return []
-          const text = editorTaskLineText(view.state, line)
-          const result = toggleTaskStartEndLineWithNext(text)
-          if (result.nextLine) nextLines.push(result.nextLine)
-          return result.line !== text ? [{ from: line.from, to: line.to, insert: result.line }] : []
-        })
-      const updatedLines = replaceTaskText(view.state, changes, true)
-      if (nextLines.length > 0) {
-        const rows = editorTaskLines(view.state.update(updatedLines).state)
-        rows.push(...parseEditorTaskLines(nextLines.join('\n')))
-        view.dispatch(replaceEditorTaskLines(view.state, rows))
-        return true
-      }
-      if (changes.length === 0) return true
-
-      const nextDoc = updatedLines.changes.apply(view.state.doc)
-      const selection = EditorSelection.create(
-        selectionSnapshot.map((range) => {
-          const lineColumnToPosition = ({ lineNumber, column }: { lineNumber: number; column: number }) => {
-            const line = nextDoc.line(lineNumber)
-            return line.from + Math.min(column, line.length)
-          }
-          return EditorSelection.range(lineColumnToPosition(range.anchor), lineColumnToPosition(range.head))
-        }),
-        view.state.selection.mainIndex,
-      )
-      view.dispatch(updatedLines, { sequential: true, selection })
-      return true
-    }
-
-    const line = view.state.doc.lineAt(view.state.selection.main.head)
-    if (isMemoLineAt(view, line.from)) return true
-    const text = editorTaskLineText(view.state, line)
-    const result = toggleTaskStartEndLineWithNext(text)
-    if (result.line === text && !result.nextLine) return true
-    const updatedLine = splitTaskAttributes(result.line)
-    const rows = editorTaskLines(view.state)
-    rows[line.number - 1] = { ...rows[line.number - 1], ...updatedLine }
-    if (result.nextLine) rows.push(...parseEditorTaskLines(result.nextLine))
-    view.dispatch(replaceEditorTaskLines(view.state, rows), {
-      sequential: true,
-      selection: { anchor: line.from + Math.min(updatedLine.body.length, view.state.selection.main.head - line.from) },
-    })
+    const transaction = toggleSelectedTaskTimes(view.state)
+    if (transaction) view.dispatch(transaction)
     return true
   }, [toggleViewTaskStartEnd, viewOnly])
 
@@ -1898,24 +1830,7 @@ function EditorApp() {
         head: positionToLineColumn(range.head),
       }
     })
-    const lineNumbers = new Set<number>()
-    for (const range of view.state.selection.ranges) {
-      if (range.empty) {
-        lineNumbers.add(view.state.doc.lineAt(range.head).number)
-        continue
-      }
-
-      const from = Math.min(range.from, range.to)
-      const to = Math.max(range.from, range.to)
-      const firstLine = view.state.doc.lineAt(from).number
-      const lastLine = view.state.doc.lineAt(Math.max(from, to - 1)).number
-      for (let lineNumber = firstLine; lineNumber <= lastLine; lineNumber += 1) {
-        lineNumbers.add(lineNumber)
-      }
-    }
-
-    const changes = [...lineNumbers]
-      .sort((a, b) => a - b)
+    const changes = selectedTaskLineNumbers(view.state)
       .flatMap((lineNumber) => {
         const line = view.state.doc.line(lineNumber)
         if (isMemoLineAt(view, line.from)) return []
@@ -1945,8 +1860,8 @@ function EditorApp() {
   const syncVirtualTaskEdits = useCallback((update: ViewUpdate) => {
     const files = new Map(viewFilesRef.current)
     const updatedLines = new Map<number, string>()
-    const attributes = new Map(update.transactions.flatMap((transaction) => transaction.effects.flatMap(
-      (effect) => effect.is(pushRowAttributes) ? [[effect.value.id, effect.value.edits] as const] : [],
+    const rowEdits = new Map(update.transactions.flatMap((transaction) => transaction.effects.flatMap(
+      (effect) => effect.is(editTaskRow) ? [[effect.value.id, effect.value] as const] : [],
     )))
     const numbers = new Map<number, number>()
     const visibleRows = update.state.field(taskAttributeRows)
@@ -1955,15 +1870,15 @@ function EditorApp() {
       numbers.set(visibleRows[line.number - 1].id, line.number)
     })
     const visibleNumberById = new Map(visibleViewTasksRef.current.map((task, index) => [task.id, index + 1]))
-    for (const id of attributes.keys()) {
+    for (const id of rowEdits.keys()) {
       const number = visibleNumberById.get(id)
       if (number !== undefined) numbers.set(id, number)
     }
-    const touched = new Set([...numbers.keys(), ...attributes.keys()])
+    const touched = new Set([...numbers.keys(), ...rowEdits.keys()])
     for (const task of viewTasksRef.current) {
       if (!touched.has(task.id)) continue
       const number = numbers.get(task.id)
-      const pushed = attributes.get(task.id)
+      const edit = rowEdits.get(task.id)
       const source = files.get(task.source)
       if (!source) continue
 
@@ -1971,9 +1886,8 @@ function EditorApp() {
       if (number !== undefined) {
         line = editorTaskLineText(update.state, update.state.doc.line(number))
       } else {
-        if (!pushed) continue
-        const { body, attributes } = splitTaskAttributes(task.line)
-        line = serializeTaskLine(body, applyAttributeEdits(attributes, pushed))
+        if (!edit) continue
+        line = serializeEditorTaskLine(applyTaskRowEdit({ id: task.id, ...splitEditorTaskLine(task.line) }, edit))
       }
       if (line === task.line) continue
       files.set(task.source, {
@@ -2028,8 +1942,10 @@ function EditorApp() {
     const view = editorView.current
     if (!view) return
 
-    const line = view.state.doc.lineAt(view.state.selection.main.head)
-    const ref = getRefValueFromLine(editorTaskLineText(view.state, line))
+    const cursor = view.state.selection.main.head
+    const line = view.state.doc.lineAt(cursor)
+    const ref = getRefValueFromLine(line.text, cursor - line.from) ??
+      getRefValueFromLine(editorTaskLineText(view.state, line))
     if (ref) await openReference(ref)
   }, [openReference])
 
@@ -2041,31 +1957,41 @@ function EditorApp() {
 
   const editCurrentTaskAttributes = useCallback((view: EditorView) => {
     const line = view.state.doc.lineAt(view.state.selection.main.head)
-    if (isMemoLineAt(view, line.from) || !parseTaskLine(line.text).date) return false
+    if (isMemoLineAt(view, line.from)) return false
     const row = view.state.field(taskAttributeRows)[line.number - 1]
-    openAttributeDetails({ id: row.id, title: 'タスク属性', text: row.attributes.join(' ') })
+    const { date, start, end } = parseTaskLine(serializeEditorTaskLine({ ...row, body: line.text }))
+    if (!date) return false
+    const text = [start && `開始 ${start}`, end && `完了 ${end}`, row.attributes.join(' ')].filter(Boolean).join('\n')
+    openAttributeDetails({ id: row.id, title: 'タスク属性', text })
     return true
   }, [openAttributeDetails])
 
   const applyAttributePush = () => {
     const view = editorView.current
     if (!view || !attributeDetails) return
-    const row = view.state.field(taskAttributeRows).find(({ id }) => id === attributeDetails.id)
-    if (!row) {
+    const rows = view.state.field(taskAttributeRows)
+    const index = rows.findIndex(({ id }) => id === attributeDetails.id)
+    if (index < 0) {
       setAttributeError('編集するタスクが見つかりません。')
       return
     }
     try {
-      const after = pushTaskAttributes(row.attributes, attributeInput)
-      if (after !== row.attributes) {
-        const before = row.attributes
-        const names = new Set([...before, ...after].map(matchTaskAttributeName))
-        const edits = [...names].map((name) => ({
-          name,
-          from: before.filter((token) => matchTaskAttributeName(token) === name),
-          to: after.filter((token) => matchTaskAttributeName(token) === name),
-        })).filter(({ from, to }) => from.length !== to.length || from.some((value, index) => value !== to[index]))
-        view.dispatch({ effects: pushRowAttributes.of({ id: row.id, edits }), annotations: isolateHistory.of('full') })
+      const line = view.state.doc.line(index + 1)
+      const { id, attributes: before } = rows[index]
+      const { body, attributes: after } = pushTaskLineAttributes(line.text, before, attributeInput)
+      const names = new Set([...before, ...after].map(matchTaskAttributeName))
+      const edits = [...names].map((name) => ({
+        name,
+        from: before.filter((token) => matchTaskAttributeName(token) === name),
+        to: after.filter((token) => matchTaskAttributeName(token) === name),
+      })).filter(({ from, to }) => from.length !== to.length || from.some((value, index) => value !== to[index]))
+      const changes = body === line.text ? undefined : { from: line.from, to: line.to, insert: body }
+      if (changes || edits.length) {
+        view.dispatch({
+          changes,
+          effects: edits.length ? editTaskRow.of({ id, edits }) : undefined,
+          annotations: isolateHistory.of('full'),
+        })
       }
       attributeDialogRef.current?.close()
       view.focus()
@@ -2083,7 +2009,7 @@ function EditorApp() {
     if (!view) return
     setSessionMenuOpen(false)
     setExportSource({
-      text: editorTaskText(view.state),
+      text: editorTaskText(view.state, serializeTaskLineWithTimeColumns),
       filtered: filterActiveRef.current,
       fileName: fileNameRef.current,
     })
@@ -2239,6 +2165,7 @@ function EditorApp() {
         editaskSetup,
         taskAttributeRows,
         taskAttributeHistory,
+        compactPastedTaskTimes,
         taskMoveHistory,
         search(),
         EditorState.phrases.of({
@@ -2368,20 +2295,20 @@ function EditorApp() {
             const hadSelection = update.startState.selection.ranges.some((range) => !range.empty)
             if (hasSelection !== hadSelection) setHasForecastSelection(hasSelection)
           }
-          const pushes = update.transactions.flatMap((transaction) => transaction.effects.flatMap(
-            (effect) => effect.is(pushRowAttributes) ? [effect.value] : [],
+          const rowEdits = update.transactions.flatMap((transaction) => transaction.effects.flatMap(
+            (effect) => effect.is(editTaskRow) ? [effect.value] : [],
           ))
-          if (!viewOnlyRef.current && pushes.length) {
-            const edits = new Map(pushes.map(({ id, edits }) => [id, edits]))
+          if (!viewOnlyRef.current && rowEdits.length) {
+            const edits = new Map(rowEdits.map((edit) => [edit.id, edit]))
             parkedRowsRef.current = parkedRowsRef.current.map((row) =>
-              edits.has(row.id) ? { ...row, attributes: applyAttributeEdits(row.attributes, edits.get(row.id)!) } : row)
+              edits.has(row.id) ? applyTaskRowEdit(row, edits.get(row.id)!) : row)
           }
-          if (update.docChanged || pushes.length) {
+          if (update.docChanged || rowEdits.length) {
             const isDirectVirtualEdit =
               viewOnlyRef.current &&
               update.transactions.some(
                 (transaction) =>
-                  (transaction.docChanged || pushes.length) && !transaction.annotation(virtualDocumentChange),
+                  (transaction.docChanged || rowEdits.length) && !transaction.annotation(virtualDocumentChange),
               )
             if (isDirectVirtualEdit) {
               syncVirtualTaskEdits(update)
@@ -2393,7 +2320,7 @@ function EditorApp() {
             if (!viewOnlyRef.current && saveStateRef.current !== 'saving' && saveStateRef.current !== 'conflict') {
               updateFileSaveState(currentText)
             }
-            if (!viewOnlyRef.current && pushes.length) setTodayTaskSummary(summarizeTodayTasks(currentText))
+            if (!viewOnlyRef.current && rowEdits.length) setTodayTaskSummary(summarizeTodayTasks(currentText))
           }
         }),
         EditorView.domEventHandlers({
@@ -2412,16 +2339,11 @@ function EditorApp() {
               return true
             }
 
-            if (isMemoLineAt(view, position)) {
-              const offset = position - line.from
-              const ref = [...line.text.matchAll(/\b(?:ref|r):(\S+)/g)].find(
-                (match) => match.index <= offset && offset < match.index + match[0].length,
-              )
-              if (ref) {
-                event.preventDefault()
-                void openReference(ref[1])
-                return true
-              }
+            const ref = getRefValueFromLine(line.text, position - line.from)
+            if (ref && (isSingleFileRef(ref) || isMemoLineAt(view, position))) {
+              event.preventDefault()
+              void openReference(ref)
+              return true
             }
 
             return false
@@ -2431,7 +2353,7 @@ function EditorApp() {
               !event.isComposing && !event.repeat) {
               // Shift changes event.key to a symbol on the main number row.
               const digit = /^(?:Digit|Numpad)([0-9])$/.exec(event.code)?.[1]
-              if (digit && moveCurrentTask(view, digit)) {
+              if (digit && moveSelectedTasks(view, digit)) {
                 event.preventDefault()
                 return true
               }
@@ -2532,7 +2454,7 @@ function EditorApp() {
     currentEditorFullText,
     editCurrentTaskAttributes,
     closeFilter,
-    moveCurrentTask,
+    moveSelectedTasks,
     deleteViewTasks,
     pasteDocumentLines,
     pasteViewTasks,
