@@ -1,6 +1,7 @@
 import { deleteCharBackward, history, redo, undo } from '@codemirror/commands'
 import { EditorSelection, EditorState, Transaction } from '@codemirror/state'
 import { describe, expect, it } from 'vitest'
+import { isCompletedTaskLine } from '../domain/editaskText'
 import { buildExportText } from '../domain/exportText'
 import {
   pushTaskAttributes, pushTaskLineAttributes, serializeDraftTaskLine, serializeTaskLine, serializeTaskLineWithTimeColumns, splitTaskAttributes,
@@ -193,7 +194,9 @@ describe('task time columns', () => {
     const editor = setup(original)
     editor.dispatch(toggleSelectedTaskTimes(editor.state, '09:30')!)
     expect(editor.state.doc.toString()).toBe('2099/01/01 木 Review\n2099/01/02 金 Review')
-    expect(editorTaskText(editor.state)).toBe('09:00 09:30 2099/01/01 木 Review rep:1\n            2099/01/02 金 Review rep:1')
+    const text = editorTaskText(editor.state)
+    expect(text).toBe('09:00 09:30 2099/01/01 木 Review rep:1\n            2099/01/02 金 Review rep:1')
+    expect(text.split('\n').map((line) => isCompletedTaskLine(line))).toEqual([true, false])
     expect(undo(editor)).toBe(true)
     expect(editorTaskText(editor.state)).toBe(original)
   })

@@ -24,6 +24,7 @@ import {
   isUrlRef,
   normalizeDocumentText,
   parseTaskLine,
+  replaceSourceTaskLine,
   shiftTaskDateLine,
   summarizeTodayTasks,
   todayJst,
@@ -310,15 +311,6 @@ function summarizeViewFiles(files: Iterable<EditaskFile>) {
     estimatedMinutes += summary.estimatedMinutes
   }
   return { remaining, completed, estimatedMinutes }
-}
-
-function replaceSourceTaskLine(content: string, lineNumber: number, line: string, nextLine?: string): string {
-  const newline = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n'
-  const lines = content.split(/\r\n|\n|\r/)
-  if (lineNumber < 1 || lineNumber > lines.length) return content
-  lines[lineNumber - 1] = line
-  if (nextLine) lines.push(nextLine)
-  return lines.join(newline)
 }
 
 function insertSourceTaskLine(

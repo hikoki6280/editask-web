@@ -12,6 +12,7 @@ import {
   parseEstimateMinutes,
   parseTaskLine,
   remainingTaskEstimateMinutes,
+  replaceSourceTaskLine,
   shiftTaskDateLine,
   summarizeTodayTasks,
   taskDisplaySection,
@@ -41,14 +42,10 @@ describe('toggleTaskStartEndLine', () => {
 })
 
 describe('isCompletedTaskLine', () => {
-  it('detects ended tasks on or before today', () => {
-    expect(
-      isCompletedTaskLine(`09:10 10:20 2026/06/25 ${THU} task`, {
-        year: 2026,
-        month: 6,
-        day: 25,
-      }),
-    ).toBe(true)
+  it('uses the end time regardless of the task date', () => {
+    expect(isCompletedTaskLine(`09:10 10:20 2026/06/25 ${THU} task`)).toBe(true)
+    expect(isCompletedTaskLine(`09:10 10:20 2099/01/01 ${THU} task`)).toBe(true)
+    expect(isCompletedTaskLine(`09:10       2099/01/01 ${THU} task`)).toBe(false)
   })
 })
 
@@ -363,6 +360,23 @@ describe('toggleTaskStartEndLineWithNext', () => {
     expect(nextRecurringDate(line)).toEqual({ year: 2026, month: 3, day: 1 })
     expect(toggleTaskStartEndLineWithNext(line, '10:20').nextLine)
       .toContain('2026/03/01 日 task rep:1 months:3,1 days:3,1')
+  })
+})
+
+describe('replaceSourceTaskLine', () => {
+  it('writes multiple completions and their next tasks at the line numbers used by the execution view', () => {
+    const first = `09:10       2026/06/26 ${FRI} first rep:7`
+    const second = `09:20       2026/06/27 ${SAT} second rep:7`
+    const untouched = '            2026/06/28 日 untouched'
+    const content = [first, second, untouched, ''].join('\r\n')
+    const firstCompletion = toggleTaskStartEndLineWithNext(first, '10:20')
+    const afterFirst = replaceSourceTaskLine(content, 1, firstCompletion.line, firstCompletion.nextLine)
+    const secondCompletion = toggleTaskStartEndLineWithNext(second, '10:20')
+    const afterSecond = replaceSourceTaskLine(afterFirst, 3, secondCompletion.line, secondCompletion.nextLine)
+
+    expect(afterSecond.split('\r\n')).toEqual([
+      firstCompletion.line, firstCompletion.nextLine, secondCompletion.line, secondCompletion.nextLine, untouched, '',
+    ])
   })
 })
 
