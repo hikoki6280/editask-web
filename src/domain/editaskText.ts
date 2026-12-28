@@ -619,10 +619,9 @@ export function toggleTaskStartEndLineWithNext(
   return { line: formatTaskLine({ ...task, start: undefined, end: undefined }), ended: false }
 }
 
-export function isCompletedTaskLine(line: string, today = todayJst()): boolean {
+export function isCompletedTaskLine(line: string): boolean {
   const task = parseTaskLine(line)
-  if (task.raw !== undefined || !task.date || !task.end) return false
-  return compareDate(task.date, today) <= 0
+  return Boolean(task.date && task.end)
 }
 
 export function isStartedTaskLine(line: string): boolean {
@@ -726,6 +725,15 @@ export function aggregateTaskLines(
       return a.source.localeCompare(b.source, 'ja')
     })
     .map(({ line, source, sourceLineNumber }) => ({ line, source, sourceLineNumber }))
+}
+
+export function replaceSourceTaskLine(content: string, lineNumber: number, line: string, nextLine?: string): string {
+  const newline = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n'
+  const lines = content.split(/\r\n|\n|\r/)
+  if (lineNumber < 1 || lineNumber > lines.length) return content
+  lines[lineNumber - 1] = line
+  if (nextLine) lines.splice(lineNumber, 0, nextLine)
+  return lines.join(newline)
 }
 
 export function collectFileRefs(text: string): Set<string> {
