@@ -1,5 +1,5 @@
 import { classifyDocumentLines } from './documentStructure'
-import { addDays, formatTaskTimePrefix, isSingleFileRef, parseTaskLine, taskAttributeTokens, taskDateOffset } from './editaskText'
+import { addDays, formatTaskTimePrefix, isSingleFileRef, parseTaskLine, taskAttributeTokens, taskDateOffset, taskOrderAttributeMatchesDate } from './editaskText'
 import { findHttpUrls } from './httpUrls'
 
 function isInlineRef({ name, value }: { name: string; value: string }): boolean {
@@ -43,7 +43,10 @@ export function serializeTaskLine(body: string, attributes: readonly string[]): 
       text = text.slice(0, position) + '\\' + text.slice(position)
     }
   }
-  return joinTaskAttributes(text, attributes)
+  const date = task.date
+  const currentAttributes = date ? attributes.filter((token) =>
+    !token.startsWith('order:') || taskOrderAttributeMatchesDate(token, date)) : attributes
+  return joinTaskAttributes(text, currentAttributes)
 }
 
 export function serializeTaskLineWithTimeColumns(body: string, attributes: readonly string[]): string {
@@ -85,6 +88,7 @@ const invalidPush = '属性は ref:project、m:30、rep:7 のように入力し�
 const commandPattern = /(?:^|\s)(rep|days|months|hold|ref|r|overdue|m)\s*:/g
 
 function isValidAttributeValue(key: string, value: string): boolean {
+  if (key === 'order') return Number.isSafeInteger(Number(value.split('@')[0]))
   const date = { year: 2099, month: 1, day: 1 }
   const { attrs } = parseTaskLine(`2099/01/01 task ${key}:${value}`)
   switch (key) {

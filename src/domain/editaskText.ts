@@ -16,6 +16,7 @@ export type TaskAttrs = {
   ref?: string
   estimateMinutes?: number
   overdue?: number
+  order?: { rank: number; date: string }
 }
 
 export type Task = {
@@ -51,7 +52,7 @@ export type SourcedTaskLine = {
 const LINE_RE =
   /^(?<prefix>\s*(?:(?<start>\d{2}:\d{2}|-)(?:\s+(?<end>\d{2}:\d{2}|-))?\s+)?)(?<date>\d{4}\/\d{1,2}\/\d{1,2})(?:\s+(?<dow>[月火水木金土日]))?(?:\s+(?<rest>.*?))?\s*$/
 export const taskAttributePattern =
-  /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<key>rep|days|months|hold|ref|r|overdue):(?<val>\S+))/g
+  /\b(?:(?<estimate>m)[ \t]*:(?:[ \t]*(?!\w+[ \t]*:)(?<estimateValue>\S+))?|(?<order>order):(?<orderValue>[1-9]\d*@\d{4}\/\d{2}\/\d{2})(?=\s|$)|(?<key>rep|days|months|hold|ref|r|overdue):(?<val>\S+))/g
 
 export function taskAttributeTokens(text: string) {
   const urls = findHttpUrls(text)
@@ -59,11 +60,11 @@ export function taskAttributeTokens(text: string) {
     const from = match.index
     if (urls.some((url) => url.from <= from && from < url.to)) return []
     const escapes = /\\+$/.exec(text.slice(0, from))?.[0].length ?? 0
-    const name = match.groups?.estimate ?? match.groups?.key ?? ''
+    const name = match.groups?.estimate ?? match.groups?.order ?? match.groups?.key ?? ''
     return [{
       from, to: from + match[0].length, escapes,
       name: name === 'r' ? 'ref' : name,
-      value: match.groups?.estimateValue ?? match.groups?.val ?? '',
+      value: match.groups?.estimateValue ?? match.groups?.orderValue ?? match.groups?.val ?? '',
       text: match[0],
     }]
   })
@@ -75,13 +76,13 @@ const SHORT_MMDD_RE = /^\s*(?<m>\d{1,2})\/(?<d>\d{1,2})(?:\s+(?<desc>.*))?$/
 
 const WEEKDAYS: Weekday[] = ['日', '月', '火', '水', '木', '金', '土']
 
-export function todayJst(): DateOnly {
+export function todayJst(now = new Date()): DateOnly {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Tokyo',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).formatToParts(new Date())
+  }).formatToParts(now)
   const get = (type: string) => Number(parts.find((part) => part.type === type)?.value)
   return { year: get('year'), month: get('month'), day: get('day') }
 }
@@ -104,7 +105,7 @@ export function addDays(date: DateOnly, days: number): DateOnly {
   return fromDate(next)
 }
 
-function compareDate(a: DateOnly, b: DateOnly): number {
+export function compareDate(a: DateOnly, b: DateOnly): number {
   return toDate(a).getTime() - toDate(b).getTime()
 }
 
@@ -112,7 +113,7 @@ function dateOrdinal(date?: DateOnly): number {
   return date ? Math.floor(toDate(date).getTime() / 86400000) : 1_000_000_000
 }
 
-function formatDate(date: DateOnly): string {
+export function formatDate(date: DateOnly): string {
   return `${date.year.toString().padStart(4, '0')}/${date.month.toString().padStart(2, '0')}/${date.day
     .toString()
     .padStart(2, '0')}`
@@ -132,7 +133,7 @@ function parseDate(value: string): DateOnly | undefined {
   return { year, month, day }
 }
 
-function deriveDow(date: DateOnly): Weekday {
+export function deriveDow(date: DateOnly): Weekday {
   return WEEKDAYS[toDate(date).getUTCDay()]
 }
 
@@ -224,6 +225,10 @@ function parseAttrs(text: string): TaskAttrs {
     } else if (key === 'overdue') {
       const overdue = Number(val)
       if (Number.isInteger(overdue) && overdue >= 1) attrs.overdue = overdue
+    } else if (key === 'order') {
+      const [rankText, date] = val.split('@')
+      const rank = Number(rankText)
+      if (Number.isSafeInteger(rank)) attrs.order = { rank, date }
     } else if (key === 'ref') {
       attrs.ref = val
     }
@@ -267,6 +272,28 @@ export function taskDateOffset(line: string): number {
   return LINE_RE.exec(line)?.groups?.prefix.length ?? 0
 }
 
+export function formatTaskOrderAttribute(date: DateOnly, rank: number): string {
+  return `order:${rank}@${formatDate(date)}`
+}
+
+export function taskOrderAttributeMatchesDate(attribute: string, date: DateOnly): boolean {
+  return attribute.slice(attribute.indexOf('@') + 1) === formatDate(date)
+}
+
+export function hasTaskHold(task: Task): boolean {
+  return task.attrs.hold !== undefined || task.attrs.holdDow !== undefined
+}
+
+export function taskOrderRank(task: Task): number | undefined {
+  if (task.end || !task.date || hasTaskHold(task) || task.desc.startsWith('--')) return undefined
+  const order = task.attrs.order
+  return order?.date === formatDate(task.date) ? order.rank : undefined
+}
+
+function taskSortOrder(task: Task): number {
+  return !task.end && hasTaskHold(task) ? -Infinity : taskOrderRank(task) ?? Infinity
+}
+
 export function formatTaskTimePrefix(start?: string, end?: string): string {
   return `${(start ?? (end ? '-' : '')).padEnd(5, ' ')} ${(end ?? '').padEnd(5, ' ')} `
 }
@@ -283,7 +310,9 @@ export function formatTaskLine(task: Task): string {
   const parts = []
   if (task.date) parts.push(formatDate(task.date))
   if (task.dow) parts.push(task.dow)
-  const desc = task.desc.trim()
+  const date = task.date
+  const desc = date ? descriptionWithout(task.desc, (name, token) =>
+    name === 'order' && !taskOrderAttributeMatchesDate(token, date), 'order:') : task.desc.trim()
   if (desc) parts.push(desc)
   const times = formatTaskTimePrefix(task.start, task.end)
   return parts.length ? times + parts.join(' ') : times.slice(0, -1)
@@ -325,12 +354,21 @@ function nearestWeekdayDate(today: DateOnly, targetDow: Weekday): DateOnly {
   return today
 }
 
-function normalizeToTasks(text: string, today = todayJst()): Task[] {
-  const lines = text.split(/\r?\n/)
-  const out: string[] = []
-  let lastDate: DateOnly | undefined
+type DocumentTaskLine = { task: Task; sourceLine: number; inheritedFrom?: number }
 
-  for (let line of lines) {
+export function readDocumentTaskLines(text: string, today = todayJst()): DocumentTaskLine[] {
+  const lines = text.split(/\r\n|\n|\r/)
+  const kinds = classifyDocumentLines(lines.join('\n'))
+  const out: DocumentTaskLine[] = []
+  let dateSource: { date: DateOnly; sourceLine: number } | undefined
+
+  for (const [index, source] of lines.entries()) {
+    if (kinds[index] !== 'content') {
+      dateSource = undefined
+      continue
+    }
+    let line = source
+    let inheritedFrom: number | undefined
     if (!line.trim()) continue
 
     line = line.replace(DATE_OFFSET_RE, (...args: unknown[]) => {
@@ -365,21 +403,22 @@ function normalizeToTasks(text: string, today = todayJst()): Task[] {
       const parsed = parseTaskLine(line)
       if (parsed.raw === undefined && parsed.date) {
         line = formatTaskLine({ ...parsed, dow: deriveDow(parsed.date) })
-        lastDate = parsed.date
-        out.push(line)
+        dateSource = { date: parsed.date, sourceLine: index + 1 }
+        out.push({ task: parseTaskLine(line), sourceLine: index + 1 })
         continue
       }
-      if (lastDate && stripped && !LINE_RE.test(line)) {
-        line = formatTaskLine({ date: lastDate, dow: deriveDow(lastDate), desc: stripped, attrs: {} })
+      if (dateSource && !LINE_RE.test(line)) {
+        inheritedFrom = dateSource.sourceLine
+        line = formatTaskLine({ date: dateSource.date, dow: deriveDow(dateSource.date), desc: stripped, attrs: {} })
       }
     }
 
     const parsed = parseTaskLine(line)
-    if (parsed.raw === undefined && parsed.date) lastDate = parsed.date
-    out.push(line)
+    if (parsed.date && inheritedFrom === undefined) dateSource = { date: parsed.date, sourceLine: index + 1 }
+    out.push({ task: parsed, sourceLine: index + 1, inheritedFrom })
   }
 
-  return out.map(parseTaskLine)
+  return out
 }
 
 function classifySection(date: DateOnly | undefined, today: DateOnly): number {
@@ -393,18 +432,24 @@ function daysBetween(from: DateOnly, to: DateOnly): number {
   return Math.max(0, Math.floor((toDate(to).getTime() - toDate(from).getTime()) / 86_400_000))
 }
 
-function descriptionWithoutOverdue(desc: string): string {
-  if (!desc.includes('overdue:')) return desc.trim()
+function descriptionWithout(desc: string, remove: (name: string, token: string) => boolean, ...markers: string[]): string {
+  if (!markers.some((marker) => desc.includes(marker))) return desc.trim()
   for (const token of taskAttributeTokens(desc).reverse()) {
-    if (token.name === 'overdue' && !token.escapes) {
+    if (!token.escapes && remove(token.name, token.text)) {
       desc = desc.slice(0, token.from).trimEnd() + desc.slice(token.to)
     }
   }
   return desc.trim()
 }
 
+export function taskSortText(task: Task): string {
+  return task.raw === undefined
+    ? descriptionWithout(task.desc, (name) => name === 'overdue' || name === 'order', 'overdue:', 'order:')
+    : task.desc.trim()
+}
+
 function withOverdue(task: Task, overdue: number | undefined): Task {
-  const desc = descriptionWithoutOverdue(task.desc)
+  const desc = descriptionWithout(task.desc, (name) => name === 'overdue', 'overdue:')
   const nextDesc = overdue === undefined ? desc : `${desc}${desc ? ' ' : ''}overdue:${overdue}`
   return { ...task, desc: nextDesc, attrs: { ...task.attrs, overdue } }
 }
@@ -443,7 +488,8 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
     .map((task, index) => ({
       task,
       index,
-      sortText: task.raw === undefined ? descriptionWithoutOverdue(task.desc) : task.desc.trim(),
+      sortText: taskSortText(task),
+      order: taskSortOrder(task),
     }))
     .sort((a, b) => {
       const sectionA = classifySection(a.task.date, today)
@@ -458,6 +504,7 @@ function sortTasks(tasks: Task[], today = todayJst()): Task[] {
       const dateB = dateOrdinal(b.task.date)
       if (dateA !== dateB) return dateA - dateB
 
+      if (a.order !== b.order) return a.order - b.order
       const descCompare = a.sortText.localeCompare(b.sortText, 'ja')
       if (descCompare !== 0) return descCompare
       return a.index - b.index
@@ -476,7 +523,7 @@ const jstClockFormat = new Intl.DateTimeFormat('en-GB', {
   hourCycle: 'h23',
 })
 
-function currentJstTimeText(now = new Date()): string {
+export function currentJstTimeText(now = new Date()): string {
   const parts = jstClockFormat.formatToParts(now)
   const hour = parts.find((part) => part.type === 'hour')?.value ?? '00'
   const minute = parts.find((part) => part.type === 'minute')?.value ?? '00'
@@ -545,7 +592,7 @@ function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate()
 }
 
-function nextDateWithAttrs(base: DateOnly, attrs: TaskAttrs): DateOnly | undefined {
+export function nextDateWithAttrs(base: DateOnly, attrs: TaskAttrs): DateOnly | undefined {
   if (!attrs.rep || attrs.rep < 1) return undefined
 
   const earliest = addDays(base, attrs.rep)
@@ -575,6 +622,12 @@ export function nextRecurringDate(line: string): DateOnly | undefined {
   return task.raw === undefined && task.date ? nextDateWithAttrs(task.date, task.attrs) : undefined
 }
 
+export function nextRecurringTaskLine(task: Task): string | undefined {
+  const date = task.date && nextDateWithAttrs(task.date, task.attrs)
+  if (!date) return undefined
+  return formatTaskLine({ ...task, date, dow: deriveDow(date), start: undefined, end: undefined })
+}
+
 export function formatDateWithWeekday(date: DateOnly): string {
   return `${formatDate(date)} ${deriveDow(date)}`
 }
@@ -597,22 +650,10 @@ export function toggleTaskStartEndLineWithNext(
   }
 
   if (task.start && !task.end) {
-    const endedTask = { ...task, end: nowText }
-    const nextDate = nextRecurringDate(line)
-    const nextLine = nextDate
-      ? formatTaskLine({
-          ...task,
-          date: nextDate,
-          dow: deriveDow(nextDate),
-          start: undefined,
-          end: undefined,
-        })
-      : undefined
-
     return {
-      line: formatTaskLine(endedTask),
+      line: formatTaskLine({ ...task, end: nowText }),
       ended: true,
-      nextLine,
+      nextLine: nextRecurringTaskLine(task),
     }
   }
 
@@ -660,7 +701,8 @@ export function normalizeDocumentText(text: string, today = todayJst()): string 
     .map((region) => {
       if (region.kind === 'memo') return region.text
       if (!region.text.trim()) return ''
-      const sortedText = renderTasks(sortTasks(normalizeToTasks(region.text, today), today))
+      const tasks = readDocumentTaskLines(region.text, today).map(({ task }) => task)
+      const sortedText = renderTasks(sortTasks(tasks, today))
       return region.text.match(/[\r\n]$/) && sortedText ? `${sortedText}\n` : sortedText
     })
     .join('')
@@ -684,7 +726,7 @@ export function aggregateTaskLines(
   files: Array<{ name: string; content: string }>,
   today = todayJst(),
 ): SourcedTaskLine[] {
-  const tasks: Array<SourcedTaskLine & { task: Task; sortText: string }> = []
+  const tasks: Array<SourcedTaskLine & { task: Task; sortText: string; order: number }> = []
   for (const file of files) {
     const lines = file.content.split(/\r\n|\n|\r/)
     const lineKinds = classifyDocumentLines(file.content)
@@ -701,7 +743,7 @@ export function aggregateTaskLines(
       }
       tasks.push({
         line: formatTaskLine(task), source: file.name, sourceLineNumber: index + 1, task,
-        sortText: descriptionWithoutOverdue(task.desc),
+        sortText: taskSortText(task), order: taskSortOrder(task),
       })
     }
   }
@@ -720,6 +762,7 @@ export function aggregateTaskLines(
       if (sectionCompare !== 0) return sectionCompare
       const dateCompare = compareDate(a.task.date!, b.task.date!)
       if (dateCompare !== 0) return dateCompare
+      if (a.order !== b.order) return a.order - b.order
       const descCompare = a.sortText.localeCompare(b.sortText, 'ja')
       if (descCompare !== 0) return descCompare
       return a.source.localeCompare(b.source, 'ja')
@@ -734,6 +777,15 @@ export function replaceSourceTaskLine(content: string, lineNumber: number, line:
   lines[lineNumber - 1] = line
   if (nextLine) lines.splice(lineNumber, 0, nextLine)
   return lines.join(newline)
+}
+
+export function replaceSourceTaskLines(content: string, replacements: ReadonlyMap<number, string>): string {
+  const parts = content.split(/(\r\n|\n|\r)/)
+  for (const [lineNumber, line] of replacements) {
+    const index = (lineNumber - 1) * 2
+    if (index >= 0 && index < parts.length) parts[index] = line
+  }
+  return parts.join('')
 }
 
 export function collectFileRefs(text: string): Set<string> {

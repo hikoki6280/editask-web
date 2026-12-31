@@ -1,5 +1,5 @@
 import { Prec, RangeSetBuilder, StateEffect, type StateField } from '@codemirror/state'
-import { EditorView, GutterMarker, ViewPlugin, gutter, type ViewUpdate } from '@codemirror/view'
+import { Decoration, EditorView, GutterMarker, ViewPlugin, gutter, type ViewUpdate } from '@codemirror/view'
 import type { DocumentLineKind } from '../domain/documentStructure'
 import {
   addDays,
@@ -8,13 +8,15 @@ import {
   nextRecurringDate,
   parseTaskLine,
   remainingTaskEstimateMinutes,
+  taskDateOffset,
+  taskOrderRank,
   todayJst,
 } from '../domain/editaskText'
 import { isSeparatorLine } from '../domain/separatorLine'
 import { serializeEditorTaskLine, taskAttributeRows } from './taskAttributeState'
 
 export type TaskAttributeDetails = { title: string; text: string; id: number }
-type Icon = TaskAttributeDetails & { symbol?: string; critical?: boolean }
+type Icon = TaskAttributeDetails & { symbol: string }
 
 function formatCompactMinutes(total: number): string {
   const hours = Math.floor(Math.abs(total) / 60)
@@ -35,7 +37,7 @@ class AttributeMarker extends GutterMarker {
   eq(other: AttributeMarker) {
     return this.icons.length === other.icons.length && this.icons.every((icon, index) => {
       const next = other.icons[index]
-      return icon.symbol === next.symbol && icon.critical === next.critical && icon.text === next.text &&
+      return icon.symbol === next.symbol && icon.text === next.text &&
         icon.title === next.title && icon.id === next.id
     })
   }
@@ -46,11 +48,10 @@ class AttributeMarker extends GutterMarker {
     for (const icon of this.icons) {
       const button = group.ownerDocument.createElement('button')
       button.type = 'button'
-      button.className = icon.symbol ? 'cm-task-attribute-button' : 'cm-task-overdue-line'
-      if (icon.critical) button.classList.add('cm-task-overdue-line-critical')
-      button.textContent = icon.symbol ?? ''
+      button.className = 'cm-task-attribute-button'
+      button.textContent = icon.symbol
       button.title = `${icon.title}\n${icon.text}`
-      button.setAttribute('aria-label', icon.symbol ? `${icon.title}の詳細` : icon.text.split('\n')[0])
+      button.setAttribute('aria-label', `${icon.title}の詳細`)
       button.setAttribute('aria-haspopup', 'dialog')
       button.addEventListener('click', () => this.onDetails(icon))
       group.append(button)
@@ -59,13 +60,25 @@ class AttributeMarker extends GutterMarker {
   }
 }
 
+const taskOrderMarker = new class extends GutterMarker {
+  toDOM(view: EditorView) {
+    const marker = view.dom.ownerDocument.createElement('span')
+    marker.className = 'cm-task-order-line'
+    marker.title = '手動の実行順'
+    marker.setAttribute('role', 'img')
+    marker.setAttribute('aria-label', marker.title)
+    return marker
+  }
+}()
+
 export function taskAttributeIcons(
   lineKinds: StateField<DocumentLineKind[]>,
   onDetails: (details: TaskAttributeDetails) => void,
 ) {
   function build(view: EditorView, now = new Date()) {
     const markers = new RangeSetBuilder<GutterMarker>()
-    const overdueLines = new RangeSetBuilder<GutterMarker>()
+    const orderLines = new RangeSetBuilder<GutterMarker>()
+    const overdueDates = new RangeSetBuilder<Decoration>()
     const { state } = view
     const kinds = state.field(lineKinds)
     const rows = state.field(taskAttributeRows)
@@ -90,7 +103,8 @@ export function taskAttributeIcons(
           continue
         }
         const isRunning = task.start && !task.end
-        // The insertion order here is the display order for every task.
+        if (taskOrderRank(task) !== undefined) orderLines.add(line.from, line.from, taskOrderMarker)
+        // Collect icons starting with the one closest to the task text.
         const icons: Icon[] = []
         if (isRunning) {
           const remaining = remainingTaskEstimateMinutes(task, now)
@@ -123,24 +137,26 @@ export function taskAttributeIcons(
         }
         const holds = attributes.filter((token) => token.startsWith('hold:'))
         if (!isRunning && holds.length) icons.push({ symbol: '📅', title: '日付指定', id, text: holds.join(' ') })
-        if (icons.length) markers.add(line.from, line.from, new AttributeMarker(icons, onDetails))
+        if (icons.length) markers.add(line.from, line.from, new AttributeMarker(icons.reverse(), onDetails))
 
         const overdue = task.attrs.overdue
         if (!isRunning && overdue) {
           const prior = addDays(today, -overdue)
-          overdueLines.add(line.from, line.from, new AttributeMarker([{
-            title: '期限超過', id,
-            critical: overdue >= 3,
-            text: `${overdue} 日超過` + (Number.isFinite(prior.year)
-              ? `\n今日から逆算した日付 ${formatDateWithWeekday(prior)}` : ''),
-          }], onDetails))
+          const offset = taskDateOffset(line.text)
+          const date = /^\d{4}\/\d{1,2}\/\d{1,2}/.exec(line.text.slice(offset))?.[0]
+          if (date) overdueDates.add(line.from + offset, line.from + offset + date.length, Decoration.mark({
+            class: overdue >= 3 ? 'cm-task-overdue-date cm-task-overdue-date-critical' : 'cm-task-overdue-date',
+            attributes: { title: `${overdue} 日超過` + (Number.isFinite(prior.year)
+              ? `\n今日から逆算した日付 ${formatDateWithWeekday(prior)}` : '') },
+          }))
         }
       }
       lastLine = last
     }
     return {
       markers: markers.finish(),
-      overdueLines: overdueLines.finish(),
+      orderLines: orderLines.finish(),
+      overdueDates: overdueDates.finish(),
       hasCountdown,
     }
   }
@@ -178,7 +194,7 @@ export function taskAttributeIcons(
     destroy() {
       this.view.dom.ownerDocument.defaultView?.clearTimeout(this.timer)
     }
-  })
+  }, { decorations: (plugin) => plugin.ranges.overdueDates })
 
   // CodeMirror hides its gutters from assistive technology by default.
   // This gutter contains focusable buttons, so expose the containing gutter.
@@ -190,7 +206,7 @@ export function taskAttributeIcons(
 
   return [
     plugin,
-    Prec.high(gutter({ class: 'cm-task-overdue-gutter', markers: (view) => view.plugin(plugin)?.ranges.overdueLines ?? [] })),
+    Prec.high(gutter({ class: 'cm-task-order-gutter', markers: (view) => view.plugin(plugin)?.ranges.orderLines ?? [] })),
     gutter({ class: 'cm-task-attribute-gutter', markers: (view) => view.plugin(plugin)?.ranges.markers ?? [] }),
     accessibleGutter,
   ]

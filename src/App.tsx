@@ -5,7 +5,6 @@ import { isolateHistory } from '@codemirror/commands'
 import { basicSetup, EditorView } from 'codemirror'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { joinFilterParts } from './domain/filter'
 import { classifyDocumentLines, isMemoDelimiter } from './domain/documentStructure'
 import { sameDocumentContent } from './domain/documentComparison'
 import { findHttpUrls } from './domain/httpUrls'
@@ -25,6 +24,7 @@ import {
   normalizeDocumentText,
   parseTaskLine,
   replaceSourceTaskLine,
+  replaceSourceTaskLines,
   shiftTaskDateLine,
   summarizeTodayTasks,
   todayJst,
@@ -60,6 +60,10 @@ import {
   moveSelectedTasksTransaction, restoreMovedTaskRows, taskMoveEffect, taskMoveHistory,
   type RestoredTaskRow, type TaskMoveAction,
 } from './editor/taskMoveHistory'
+import {
+  applyTaskOrder, mergeFilteredTaskRows, planTaskOrder, taskOrderEffect, taskOrderHistory,
+  type TaskOrderAction,
+} from './editor/taskOrder'
 import { sourceGutter } from './editor/sourceGutter'
 import { buildFileQuickSearchCandidates, quickSearchFiles } from './domain/fileQuickSearch'
 import { db, firebaseEnabled } from './firebase/client'
@@ -79,6 +83,7 @@ import {
 } from './firebase/fileRepository'
 import { useAuthUser } from './hooks/useAuthUser'
 import { ExportDialog } from './ExportDialog'
+import { CalendarView } from './CalendarView'
 import { SelectedWorkForecastDialog } from './SelectedWorkForecastDialog'
 import { buildSelectedWorkForecast, type SelectedWorkForecast } from './domain/selectedWorkForecast'
 import { matchesViewSelector, parseViewRef } from './domain/viewRef'
@@ -216,6 +221,11 @@ function fileNameForHash(fileName: string): string {
 
 function fileUrl(fileName: string): string {
   return `${window.location.origin}${window.location.pathname}#/files/${fileNameForHash(fileName)}`
+}
+
+function calendarFileFromHash(): string | undefined {
+  const match = /^#\/calendar\/(.+)$/.exec(window.location.hash)
+  return match ? decodeURIComponent(match[1]) : undefined
 }
 
 function viewSpecFromHash(): string | undefined {
@@ -496,6 +506,7 @@ function EditorApp() {
   const saveStateRef = useRef<SaveState>('idle')
   const syncedContentRef = useRef<string | undefined>(undefined)
   const parkedRowsRef = useRef<EditorTaskLine[]>([])
+  const filterRowOrderRef = useRef<readonly number[]>([])
   const pendingRemoteFileRef = useRef<EditaskFile | null>(null)
   const pendingMovesRef = useRef<PendingTaskMove[]>([])
   const finishedMovesRef = useRef(new WeakSet<PendingTaskMove>())
@@ -535,6 +546,7 @@ function EditorApp() {
   const [moveRoutes, setMoveRoutes] = useState<Map<string, string>>(() => new Map())
   const [moveNotice, setMoveNotice] = useState('')
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false)
+  const [sessionMenuCanResetOrder, setSessionMenuCanResetOrder] = useState(false)
   const [attributeDetails, setAttributeDetails] = useState<TaskAttributeDetails | null>(null)
   const [attributeInput, setAttributeInput] = useState('')
   const [attributeError, setAttributeError] = useState('')
@@ -618,13 +630,16 @@ function EditorApp() {
   const todayCompletionPercent =
     todayTaskTotal > 0 ? Math.round((todayTaskSummary.completed / todayTaskTotal) * 100) : 0
 
+  const fullEditorTaskRows = useCallback((view: EditorView, visible = editorTaskLines(view.state)) => {
+    return filterActiveRef.current
+      ? mergeFilteredTaskRows(filterRowOrderRef.current, visible, parkedRowsRef.current)
+      : visible
+  }, [])
+
   const currentEditorFullText = useCallback((): string => {
     const view = editorView.current
-    if (!view) return ''
-    return filterActiveRef.current
-      ? joinFilterParts(editorTaskRowsText(parkedRowsRef.current), editorTaskText(view.state))
-      : editorTaskText(view.state)
-  }, [])
+    return view ? editorTaskRowsText(fullEditorTaskRows(view)) : ''
+  }, [fullEditorTaskRows])
 
   const setFileSaveState = useCallback((state: SaveState) => {
     saveStateRef.current = state
@@ -777,6 +792,20 @@ function EditorApp() {
   const openFileInNewTab = useCallback((nextName: string) => {
     window.open(fileUrl(nextName), '_blank', 'noopener,noreferrer')
   }, [])
+
+  const openCalendarInNewTab = () => {
+    if (saveStateRef.current === 'saving') {
+      window.alert('保存が完了してからカレンダーを開いてください。')
+      return
+    }
+    if (saveStateRef.current !== 'saved') {
+      window.alert('現在のファイルを保存してからカレンダーを開いてください。')
+      return
+    }
+    setSessionMenuOpen(false)
+    const url = `${window.location.origin}${window.location.pathname}#/calendar/${fileNameForHash(fileNameRef.current)}`
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
 
   const openFolderViewInNewTab = useCallback((path: string) => {
     window.open(viewUrl(`${path}/*`), '_blank', 'noopener,noreferrer')
@@ -975,6 +1004,89 @@ function EditorApp() {
     setCurrentFileRefs(collectFileRefs(tasks.map((task) => task.line).join('\n')))
   }, [])
 
+  const taskOrderRows = useCallback((view: EditorView, visible: EditorTaskLine[]) => {
+    return viewOnlyRef.current
+      ? viewTasksRef.current.map(({ id, line }) => ({ id, ...splitEditorTaskLine(line) }))
+      : fullEditorTaskRows(view, visible)
+  }, [fullEditorTaskRows])
+
+  const applyTaskReorder = useCallback((view: EditorView, action: TaskOrderAction) => {
+    const visible = editorTaskLines(view.state)
+    const rows = applyTaskOrder(taskOrderRows(view, visible), action)
+    if (!rows) return
+
+    if (viewOnlyRef.current) {
+      const oldTasks = new Map(viewTasksRef.current.map((task) => [task.id, task]))
+      const changedIds = new Set(action.edits.map(({ id }) => id))
+      const replacements = new Map<string, Map<number, string>>()
+      const tasks = rows.map((row) => {
+        const task = oldTasks.get(row.id)!
+        if (!changedIds.has(row.id)) return task
+        const line = serializeEditorTaskLine(row)
+        const lines = replacements.get(task.source) ?? new Map<number, string>()
+        lines.set(task.sourceLineNumber, line)
+        replacements.set(task.source, lines)
+        return { ...task, line }
+      })
+      const files = new Map(viewFilesRef.current)
+      for (const [name, lines] of replacements) {
+        const file = files.get(name)
+        if (!file) return
+        files.set(name, { ...file, content: replaceSourceTaskLines(file.content, lines) })
+      }
+      viewFilesRef.current = files
+      const target = tasks.find(({ id }) => id === action.cursorId)
+      renderVirtualTasks(tasks, {
+        refreshFilter: false,
+        cursorTarget: target ? { ...target, column: action.column } : undefined,
+      })
+      if (saveStateRef.current !== 'saving') {
+        const changed = [...files.values()].some((file) => viewBaseFilesRef.current.get(file.name)?.content !== file.content)
+        setFileSaveState(changed ? 'dirty' : 'saved')
+      }
+      return
+    }
+
+    const visibleIds = new Set(visible.map(({ id }) => id))
+    const displayed = filterActiveRef.current ? rows.filter(({ id }) => visibleIds.has(id)) : rows
+    if (filterActiveRef.current) {
+      parkedRowsRef.current = rows.filter(({ id }) => !visibleIds.has(id))
+      filterRowOrderRef.current = rows.map(({ id }) => id)
+    }
+    const index = displayed.findIndex(({ id }) => id === action.cursorId)
+    const anchor = index < 0 ? undefined : displayed.slice(0, index).reduce((position, row) =>
+      position + row.body.length + 1, Math.min(action.column, displayed[index].body.length))
+    const edit = replaceEditorTaskLines(view.state, displayed)
+    view.dispatch(edit, {
+      sequential: true,
+      annotations: Transaction.addToHistory.of(false),
+      ...(anchor === undefined ? {} : { selection: { anchor }, scrollIntoView: true }),
+    })
+    if (!edit.changes && saveStateRef.current !== 'saving' && saveStateRef.current !== 'conflict') {
+      updateFileSaveState(currentEditorFullText())
+    }
+  }, [currentEditorFullText, renderVirtualTasks, setFileSaveState, taskOrderRows, updateFileSaveState])
+
+  const currentTaskOrderAction = useCallback((view: EditorView, direction: -1 | 1 | 'reset') => {
+    const { state } = view
+    const head = state.selection.main.head
+    const line = state.doc.lineAt(head)
+    const visible = editorTaskLines(state)
+    return planTaskOrder(
+      taskOrderRows(view, visible), new Set(visible.map(({ id }) => id)), visible[line.number - 1].id,
+      head - line.from, direction,
+    )
+  }, [taskOrderRows])
+
+  const reorderTaskInEditor = useCallback((view: EditorView, direction: -1 | 1 | 'reset'): boolean => {
+    const action = currentTaskOrderAction(view, direction)
+    if (!action) return false
+    if (action.edits.length || action.positions) {
+      view.dispatch({ effects: taskOrderEffect.of(action), annotations: isolateHistory.of('full') })
+    }
+    return true
+  }, [currentTaskOrderAction])
+
   const loadVirtualView = useCallback(async () => {
     const currentUser = userRef.current
     const selectors = viewSpec ? parseViewRef(viewSpec) : undefined
@@ -985,7 +1097,13 @@ function EditorApp() {
 
     try {
       const loadedFiles = await loadViewFiles(db, currentUser.uid, selectors)
-      const files = loadedFiles.map((file) => ({ ...file, content: canonicalTaskText(normalizeDocumentText(file.content)) }))
+      const files = loadedFiles.map((file) => {
+        const original = canonicalTaskText(file.content)
+        const normalized = canonicalTaskText(normalizeDocumentText(original))
+        // The view sorts its own rows. Keep source line positions when
+        // normalization only changes layout, including after renumbering.
+        return { ...file, content: sameDocumentContent(original, normalized) ? original : normalized }
+      })
       const tasks = createViewTasks(aggregateTaskLines(files))
       parkedRowsRef.current = []
       filterActiveRef.current = false
@@ -998,11 +1116,11 @@ function EditorApp() {
       viewBaseFilesRef.current = new Map(loadedFiles.map((file) => [file.name, { ...file }]))
       renderVirtualTasks(tasks)
       setTodayTaskSummary(summarizeViewFiles(files))
-      setSaveState(files.some((file, index) => file.content !== loadedFiles[index]?.content) ? 'dirty' : 'idle')
+      setFileSaveState(files.some((file, index) => file.content !== loadedFiles[index]?.content) ? 'dirty' : 'idle')
     } catch {
       setSaveState('error')
     }
-  }, [createViewTasks, renderVirtualTasks, viewSpec])
+  }, [createViewTasks, renderVirtualTasks, setFileSaveState, viewSpec])
 
   const saveVirtualView = useCallback(async () => {
     const currentUser = userRef.current
@@ -1033,9 +1151,7 @@ function EditorApp() {
     }
     const filesToSave = [...filesBeforeSave.values()].map((file) => {
       const drafts = draftLinesByFile.get(file.name)
-      const content = drafts
-        ? file.content.split(/\r\n?|\n/).map((line, index) => drafts.get(index + 1) ?? line).join('\n')
-        : file.content
+      const content = drafts ? replaceSourceTaskLines(file.content, drafts) : file.content
       return { ...file, content: canonicalTaskText(content) }
     })
     const changedFiles = filesToSave.filter(
@@ -1087,7 +1203,7 @@ function EditorApp() {
 
     setFileSaveState('saving')
     const textToSave = currentEditorFullText()
-    const rowsToSave = [...parkedRowsRef.current, ...editorTaskLines(view.state)]
+    const rowsToSave = fullEditorTaskRows(view)
     const normalized = canonicalTaskText(normalizeDocumentText(editorTaskRowsText(rowsToSave, serializeDraftTaskLine)))
     const moves = pendingMovesRef.current
     let moveError = '移動を保存できませんでした。元のファイルにはまだ保存されています。'
@@ -1149,6 +1265,7 @@ function EditorApp() {
       const rows = reconcileEditorTaskLines(rowsToSave, normalized, (line) => canonicalTaskText(normalizeRestoreLine(line)))
       const { visibleRows, parkedRows } = partitionTaskRows(rows, filterQueryRef.current)
       parkedRowsRef.current = parkedRows
+      filterRowOrderRef.current = rows.map(({ id }) => id)
       const nextSelection = findSaveCursorPosition(visibleRows.map((row) => row.body).join('\n'), restoreTarget, selectionHead)
       view.dispatch(replaceEditorTaskLines(view.state, visibleRows), {
         sequential: true,
@@ -1164,7 +1281,7 @@ function EditorApp() {
       }
       if (fileNameRef.current === currentFileName) setFileSaveState('error')
     }
-  }, [captureCursorRestoreTarget, currentEditorFullText, saveVirtualView, setFileSaveState, updateFileSaveState, viewOnly])
+  }, [captureCursorRestoreTarget, currentEditorFullText, fullEditorTaskRows, saveVirtualView, setFileSaveState, updateFileSaveState, viewOnly])
 
   const applyFilter = useCallback(
     (input: string) => {
@@ -1172,7 +1289,8 @@ function EditorApp() {
       if (!view) return
       const query = input.trim()
       if (query === filterQueryRef.current) return
-      const fullText = currentEditorFullText()
+      const fullRows = fullEditorTaskRows(view)
+      const fullText = editorTaskRowsText(fullRows)
       const wasActive = filterActiveRef.current
       filterQueryRef.current = query
       filterActiveRef.current = Boolean(query)
@@ -1187,7 +1305,7 @@ function EditorApp() {
       // as normalization would only change its layout.
       const normalized = wasActive ? canonicalTaskText(normalizeDocumentText(fullText)) : fullText
       const rows = reconcileEditorTaskLines(
-        [...parkedRowsRef.current, ...editorTaskLines(view.state)],
+        fullRows,
         sameDocumentContent(fullText, normalized) ? normalized : fullText,
       )
       const { visibleRows, parkedRows } = partitionTaskRows(rows, query)
@@ -1196,6 +1314,7 @@ function EditorApp() {
       const restoreOffset = cursorOffsetInScroller(view, selectionHead)
       const restorePosition = findSaveCursorPosition(visibleRows.map((row) => row.body).join('\n'), restoreTarget, selectionHead)
       parkedRowsRef.current = parkedRows
+      filterRowOrderRef.current = rows.map(({ id }) => id)
       view.dispatch(replaceEditorTaskLines(view.state, visibleRows), {
         sequential: true,
         selection: { anchor: restorePosition },
@@ -1205,7 +1324,7 @@ function EditorApp() {
       })
       restoreCursorOffsetInScroller(view, restorePosition, restoreOffset)
     },
-    [captureCursorRestoreTarget, currentEditorFullText, renderVirtualTasks, viewOnly],
+    [captureCursorRestoreTarget, fullEditorTaskRows, renderVirtualTasks, viewOnly],
   )
 
   const closeFilter = useCallback(() => {
@@ -1953,7 +2072,8 @@ function EditorApp() {
     const row = view.state.field(taskAttributeRows)[line.number - 1]
     const { date, start, end } = parseTaskLine(serializeEditorTaskLine({ ...row, body: line.text }))
     if (!date) return false
-    const text = [start && `開始 ${start}`, end && `完了 ${end}`, row.attributes.join(' ')].filter(Boolean).join('\n')
+    const attributes = row.attributes.filter((token) => !token.startsWith('order:'))
+    const text = [start && `開始 ${start}`, end && `完了 ${end}`, attributes.join(' ')].filter(Boolean).join('\n')
     openAttributeDetails({ id: row.id, title: 'タスク属性', text })
     return true
   }, [openAttributeDetails])
@@ -2147,11 +2267,12 @@ function EditorApp() {
       parent: editorHost.current,
       doc: '',
       dispatchTransactions(transactions, view) {
-        const moveActions = transactions.flatMap((transaction) =>
-          transaction.effects.flatMap((effect) => effect.is(taskMoveEffect) ? [effect.value] : []),
-        )
+        const effects = transactions.flatMap((transaction) => transaction.effects)
         view.update(transactions)
-        for (const action of moveActions) applyTaskMove(view, action)
+        for (const effect of effects) {
+          if (effect.is(taskMoveEffect)) applyTaskMove(view, effect.value)
+          if (effect.is(taskOrderEffect)) applyTaskReorder(view, effect.value)
+        }
       },
       extensions: [
         editaskSetup,
@@ -2159,6 +2280,7 @@ function EditorApp() {
         taskAttributeHistory,
         compactPastedTaskTimes,
         taskMoveHistory,
+        taskOrderHistory,
         search(),
         EditorState.phrases.of({
           'match case': '大文字と小文字を区別',
@@ -2267,6 +2389,16 @@ function EditorApp() {
             {
               key: 'Mod-q',
               run: toggleCurrentLineStartEnd,
+              preventDefault: true,
+            },
+            {
+              key: 'Mod-ArrowUp',
+              run: (view) => reorderTaskInEditor(view, -1),
+              preventDefault: true,
+            },
+            {
+              key: 'Mod-ArrowDown',
+              run: (view) => reorderTaskInEditor(view, 1),
               preventDefault: true,
             },
             {
@@ -2443,6 +2575,7 @@ function EditorApp() {
     }
   }, [
     applyTaskMove,
+    applyTaskReorder,
     currentEditorFullText,
     editCurrentTaskAttributes,
     closeFilter,
@@ -2451,6 +2584,7 @@ function EditorApp() {
     pasteDocumentLines,
     pasteViewTasks,
     replaceViewTextRange,
+    reorderTaskInEditor,
     openConflictResolver,
     openRef,
     openReference,
@@ -2771,7 +2905,11 @@ function EditorApp() {
               aria-label="その他の操作"
               aria-expanded={sessionMenuOpen}
               aria-controls="session-overflow-menu"
-              onClick={() => setSessionMenuOpen((open) => !open)}
+              onClick={() => {
+                const view = editorView.current
+                if (!sessionMenuOpen && view) setSessionMenuCanResetOrder(Boolean(currentTaskOrderAction(view, 'reset')))
+                setSessionMenuOpen(!sessionMenuOpen)
+              }}
             >
               …
             </button>
@@ -2787,6 +2925,18 @@ function EditorApp() {
                 }}>
                   タスク属性を編集
                 </button>
+                {sessionMenuCanResetOrder && (
+                  <button type="button" role="menuitem" onClick={() => {
+                    const view = editorView.current
+                    setSessionMenuOpen(false)
+                    if (view) {
+                      reorderTaskInEditor(view, 'reset')
+                      view.focus()
+                    }
+                  }}>
+                    この日を辞書順に戻す
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -2794,6 +2944,11 @@ function EditorApp() {
                 >
                   Export
                 </button>
+                {!viewOnly && (
+                  <button type="button" role="menuitem" onClick={openCalendarInNewTab}>
+                    カレンダー
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -2976,6 +3131,7 @@ function EditorApp() {
                 <div><dt>Ctrl+F / Ctrl+H</dt><dd>検索 / 置換</dd></div>
                 <div><dt>Ctrl+Shift+F</dt><dd>Filter を開閉</dd></div>
                 <div><dt>Ctrl+Shift+M</dt><dd>選択範囲の作業予測</dd></div>
+                <div><dt>Ctrl+↑/↓</dt><dd>同じ日の未完了タスクを並べ替え</dd></div>
                 <div><dt>Ctrl+Shift+↑/↓</dt><dd>日付を移動</dd></div>
                 <div><dt>Ctrl+R</dt><dd>ref を開く</dd></div>
                 <div><dt>Ctrl+クリック</dt><dd>URL / ref を開く</dd></div>
@@ -3000,6 +3156,8 @@ function App() {
   if (!firebaseEnabled) return <MissingFirebaseScreen />
   if (authState.loading) return <main className="login-screen">Loading...</main>
   if (!authState.user) return <LoginScreen />
+  const calendarFile = calendarFileFromHash()
+  if (calendarFile) return <CalendarView key={`${authState.user.uid}/${calendarFile}`} fileName={calendarFile} uid={authState.user.uid} />
   return <EditorApp />
 }
 
