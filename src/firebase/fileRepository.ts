@@ -152,12 +152,14 @@ export function subscribeFile(
   fileName: string,
   onChange: (file: EditaskFile) => void,
   onError: () => void,
+  onMissing?: () => void,
 ): Unsubscribe {
   return onSnapshot(
     fileDoc(db, uid, fileName),
     (snapshot) => {
       if (!snapshot.exists()) {
-        onChange({ name: fileName, content: '', revision: 0 })
+        if (onMissing) onMissing()
+        else onChange({ name: fileName, content: '', revision: 0 })
         return
       }
 

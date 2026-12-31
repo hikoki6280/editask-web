@@ -79,6 +79,7 @@ import {
 } from './firebase/fileRepository'
 import { useAuthUser } from './hooks/useAuthUser'
 import { ExportDialog } from './ExportDialog'
+import { CalendarView } from './CalendarView'
 import { SelectedWorkForecastDialog } from './SelectedWorkForecastDialog'
 import { buildSelectedWorkForecast, type SelectedWorkForecast } from './domain/selectedWorkForecast'
 import { matchesViewSelector, parseViewRef } from './domain/viewRef'
@@ -216,6 +217,11 @@ function fileNameForHash(fileName: string): string {
 
 function fileUrl(fileName: string): string {
   return `${window.location.origin}${window.location.pathname}#/files/${fileNameForHash(fileName)}`
+}
+
+function calendarFileFromHash(): string | undefined {
+  const match = /^#\/calendar\/(.+)$/.exec(window.location.hash)
+  return match ? decodeURIComponent(match[1]) : undefined
 }
 
 function viewSpecFromHash(): string | undefined {
@@ -777,6 +783,20 @@ function EditorApp() {
   const openFileInNewTab = useCallback((nextName: string) => {
     window.open(fileUrl(nextName), '_blank', 'noopener,noreferrer')
   }, [])
+
+  const openCalendarInNewTab = () => {
+    if (saveStateRef.current === 'saving') {
+      window.alert('保存が完了してからカレンダーを開いてください。')
+      return
+    }
+    if (saveStateRef.current !== 'saved') {
+      window.alert('現在のファイルを保存してからカレンダーを開いてください。')
+      return
+    }
+    setSessionMenuOpen(false)
+    const url = `${window.location.origin}${window.location.pathname}#/calendar/${fileNameForHash(fileNameRef.current)}`
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
 
   const openFolderViewInNewTab = useCallback((path: string) => {
     window.open(viewUrl(`${path}/*`), '_blank', 'noopener,noreferrer')
@@ -2794,6 +2814,11 @@ function EditorApp() {
                 >
                   Export
                 </button>
+                {!viewOnly && (
+                  <button type="button" role="menuitem" onClick={openCalendarInNewTab}>
+                    カレンダー
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -3000,6 +3025,8 @@ function App() {
   if (!firebaseEnabled) return <MissingFirebaseScreen />
   if (authState.loading) return <main className="login-screen">Loading...</main>
   if (!authState.user) return <LoginScreen />
+  const calendarFile = calendarFileFromHash()
+  if (calendarFile) return <CalendarView key={`${authState.user.uid}/${calendarFile}`} fileName={calendarFile} uid={authState.user.uid} />
   return <EditorApp />
 }
 
