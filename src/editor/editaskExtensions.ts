@@ -24,8 +24,6 @@ import { taskAttributeRows, type EditorTaskRow } from './taskAttributeState'
 
 const attrMark = Decoration.mark({ class: 'cm-editask-attr' })
 const invalidAttrMark = Decoration.mark({ class: 'cm-editask-invalid-attr' })
-const overdueAttrMark = Decoration.mark({ class: 'cm-editask-overdue-attr' })
-const criticalOverdueAttrMark = Decoration.mark({ class: 'cm-editask-overdue-critical-attr' })
 const refMark = Decoration.mark({ class: 'cm-editask-ref' })
 const fileRefPrefixMark = Decoration.mark({ class: 'cm-editask-file-ref-prefix' })
 const refUrlMark = Decoration.mark({ class: 'cm-editask-ref-url' })
@@ -239,10 +237,6 @@ function addInlineDecorations(
         decorations.push({ from, to, decoration: refUrlMark })
         refUrlRanges.push({ from: from + refKey.length + 1, to })
       } else addFileRefDecorations(decorations, from, refKey, val, fileNames)
-    } else if (key === 'overdue' && /^\d+$/.test(val) && Number(val) >= 3) {
-      decorations.push({ from, to, decoration: criticalOverdueAttrMark })
-    } else if (key === 'overdue' && /^\d+$/.test(val) && Number(val) >= 1) {
-      decorations.push({ from, to, decoration: overdueAttrMark })
     } else {
       decorations.push({ from, to, decoration: attrMark })
     }

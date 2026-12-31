@@ -937,19 +937,20 @@
 
 .cm-task-attribute-gutter {
   border-right: 1px solid #d7dce3;
+  text-align: right;
 }
 
 .cm-task-attribute-icons {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 0 3px;
+  gap: 1px;
+  padding: 0 1px;
   white-space: nowrap;
 }
 
 .cm-task-attribute-icons .cm-task-attribute-button {
   min-height: 0;
-  padding: 0 2px;
+  padding: 0 1px;
   border: 0;
   background: transparent;
   line-height: inherit;
@@ -960,29 +961,22 @@
   background: #e8f0fe;
 }
 
-.cm-task-overdue-gutter {
+.cm-task-order-gutter {
   width: 8px;
 }
 
-.cm-task-overdue-gutter .cm-task-attribute-icons {
-  display: flex;
+.cm-task-order-line {
+  display: block;
   height: 100%;
-  padding: 0;
+  border-left: 3px solid #2563bb;
 }
 
-.cm-task-overdue-gutter .cm-task-overdue-line {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  border-left: 3px solid #d99a00;
-  border-radius: 0;
-  background: transparent;
+.cm-task-overdue-date {
+  background-color: #fff1be;
 }
 
-.cm-task-overdue-gutter .cm-task-overdue-line-critical {
-  border-left-color: #c62828;
+.cm-task-overdue-date-critical {
+  background-color: #fce0e0;
 }
 
 .task-attribute-details {
@@ -1003,13 +997,6 @@
   color: #5f6368;
 }
 
-.cm-editask-overdue-attr {
-  color: #d99a00;
-}
-
-.cm-editask-overdue-critical-attr {
-  color: #c62828;
-}
 
 .cm-editask-rep-preview {
   color: #5f6368;
